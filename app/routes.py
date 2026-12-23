@@ -84,6 +84,17 @@ def _service(request: Request):
     return request.app.state.service
 
 
+def _dispatch_timeout_response(exc: TimeoutError) -> HTTPException:
+    """503 for a vector-store dispatch that exceeded its configured bound
+    (`vector_store_bridge.dispatch_timeout_seconds`): the call is wedged on
+    the single-worker executor, not a caller error (422) or a hard failure
+    (500) — retrying later may succeed."""
+    return HTTPException(
+        status_code=503,
+        detail={"error": "chroma_dispatch_timeout", "detail": str(exc)},
+    )
+
+
 def _require_fully_ready(svc) -> None:
     """503 gate for search-touching REST routes (UPG-STDIO-MEMORY-READY):
     index/search/fetch/locate/trace/map/evict-hint all read the indexer,
@@ -172,6 +183,8 @@ async def search(body: SearchRequest, request: Request) -> SearchResponse:
         results, query_ms = await dispatch_chroma_async(
             svc, svc.search, body.query, n_results=body.n_results, language=body.language
         )
+    except TimeoutError as exc:
+        raise _dispatch_timeout_response(exc)
     except Exception as exc:
         raise HTTPException(status_code=500, detail={"error": "search_failed", "detail": str(exc)})
 
@@ -212,6 +225,8 @@ async def fetch(body: FetchRequest, request: Request) -> FetchResponse:
         # Fetch is a direct vector-store get by id — same off-loop dispatch
         # as search above.
         entries = await dispatch_chroma_async(svc, svc.fetch, body.ids)
+    except TimeoutError as exc:
+        raise _dispatch_timeout_response(exc)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail={"error": "too_many_ids", "detail": str(exc)})
     except Exception as exc:
@@ -252,7 +267,12 @@ async def fetch(body: FetchRequest, request: Request) -> FetchResponse:
 async def status(request: Request) -> StatusResponse:
     t0 = time.monotonic()
     svc = _service(request)
-    data = svc.status()
+    # svc.status() opens several sqlite connections (notes/episodes/arc
+    # counts, graph staleness) and can wait on sqlite locks — run it in
+    # Starlette's threadpool, like /v1/index, so a blocked status call never
+    # starves the single event loop for every other request. processing_ms
+    # still measures the whole handler, threadpool hop included.
+    data = await run_in_threadpool(svc.status)
     return StatusResponse(
         **data,
         processing_ms=int((time.monotonic() - t0) * 1000),
@@ -400,6 +420,8 @@ async def remember(body: RememberRequest, request: Request) -> RememberResponse:
             user_quote=body.user_quote,
             pin=body.pin,
         )
+    except TimeoutError as exc:
+        raise _dispatch_timeout_response(exc)
     except ValueError as exc:
         # TRIGGER-ENGINE wave 1: malformed triggers, an unrecognised
         # provenance/scope combination (e.g. provenance='auto' +
@@ -462,27 +484,30 @@ async def recall(body: RecallRequest, request: Request) -> RecallResponse:
     if getattr(svc, "search_only", False):
         from app.service import _SEARCH_ONLY_MSG
         raise HTTPException(status_code=503, detail={"error": "search_only_mode", "detail": _SEARCH_ONLY_MSG})
-    notes_text = await dispatch_chroma_async(
-        svc,
-        svc.recall,
-        query=body.query,
-        tags=body.tags,
-        priority=body.priority,
-        limit=body.limit,
-        kind=body.kind,
-        boot=body.boot,
-        min_similarity=body.min_similarity,
-        file_path=body.file_path,
-        command=body.command,
-        max_age_days=body.max_age_days,
-        sort_by=body.sort_by,
-        detail=body.detail,
-        note_id=body.note_id,
-        surface=body.surface,
-        hook_event=body.hook_event,
-        session_id=body.session_id,
-        events=body.events,
-    )
+    try:
+        notes_text = await dispatch_chroma_async(
+            svc,
+            svc.recall,
+            query=body.query,
+            tags=body.tags,
+            priority=body.priority,
+            limit=body.limit,
+            kind=body.kind,
+            boot=body.boot,
+            min_similarity=body.min_similarity,
+            file_path=body.file_path,
+            command=body.command,
+            max_age_days=body.max_age_days,
+            sort_by=body.sort_by,
+            detail=body.detail,
+            note_id=body.note_id,
+            surface=body.surface,
+            hook_event=body.hook_event,
+            session_id=body.session_id,
+            events=body.events,
+        )
+    except TimeoutError as exc:
+        raise _dispatch_timeout_response(exc)
     return RecallResponse(
         notes=notes_text,
         processing_ms=int((time.monotonic() - t0) * 1000),
@@ -723,11 +748,14 @@ async def commit_note(body: CommitNoteRequest, request: Request) -> CommitNoteRe
     if getattr(svc, "search_only", False):
         from app.service import _SEARCH_ONLY_MSG
         raise HTTPException(status_code=503, detail={"error": "search_only_mode", "detail": _SEARCH_ONLY_MSG})
-    note_id = await dispatch_chroma_async(
-        svc,
-        svc.record_commit_note,
-        sha=body.sha, subject=body.subject, branch=body.branch, files=body.files,
-    )
+    try:
+        note_id = await dispatch_chroma_async(
+            svc,
+            svc.record_commit_note,
+            sha=body.sha, subject=body.subject, branch=body.branch, files=body.files,
+        )
+    except TimeoutError as exc:
+        raise _dispatch_timeout_response(exc)
     return CommitNoteResponse(
         note_id=note_id,
         processing_ms=int((time.monotonic() - t0) * 1000),
@@ -816,7 +844,10 @@ async def memory_clear(request: Request) -> dict:
     if getattr(svc, "search_only", False):
         from app.service import _SEARCH_ONLY_MSG
         raise HTTPException(status_code=503, detail={"error": "search_only_mode", "detail": _SEARCH_ONLY_MSG})
-    deleted = await dispatch_chroma_async(svc, svc.forget_all)
+    try:
+        deleted = await dispatch_chroma_async(svc, svc.forget_all)
+    except TimeoutError as exc:
+        raise _dispatch_timeout_response(exc)
     return {"deleted": deleted}
 
 
@@ -827,11 +858,14 @@ async def forget(body: ForgetRequest, request: Request) -> dict:
     if getattr(svc, "search_only", False):
         from app.service import _SEARCH_ONLY_MSG
         raise HTTPException(status_code=503, detail={"error": "search_only_mode", "detail": _SEARCH_ONLY_MSG})
-    if body.note_id is not None:
-        deleted = await dispatch_chroma_async(svc, svc.forget_note, body.note_id)
-        return {"deleted": 1 if deleted else 0, "note_id": body.note_id, "found": deleted}
-    if body.all:
-        return {"deleted": await dispatch_chroma_async(svc, svc.forget_all)}
+    try:
+        if body.note_id is not None:
+            deleted = await dispatch_chroma_async(svc, svc.forget_note, body.note_id)
+            return {"deleted": 1 if deleted else 0, "note_id": body.note_id, "found": deleted}
+        if body.all:
+            return {"deleted": await dispatch_chroma_async(svc, svc.forget_all)}
+    except TimeoutError as exc:
+        raise _dispatch_timeout_response(exc)
     raise HTTPException(
         status_code=422,
         detail="Pass note_id to delete one note, or all=true to clear every note.",

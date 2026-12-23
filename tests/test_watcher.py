@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
-from agent.watcher import CodeWatcher, _DebounceTimer
+from agent.watcher import CodeWatcher, _DebounceTimer, _default_rss_mb, _rss_from_proc_status
 
 
 # ---------------------------------------------------------------------------
@@ -967,6 +967,23 @@ class TestBurstCoalescing:
                 watcher._burst_quiet_timer.cancel()
                 watcher._burst_quiet_timer = None
 
+    def test_default_rss_limit_is_enabled_and_trips_on_a_huge_peak(self):
+        # The bundled default must actually enable the guard (previously
+        # max_rss_mb: 0 disabled it outright). The threshold sits well above
+        # a healthy workspace's working set but below the runaway RSS that
+        # motivated the guard, so the gate must trip on a huge (injected)
+        # current reading with no test-only patching of the constant.
+        from agent import config
+
+        assert config.WATCHER_MAX_RSS_MB > 0
+        assert config.WATCHER_MAX_RSS_MB == 8192
+
+        watcher = CodeWatcher(_mock_indexer())
+        watcher._rss_reader = lambda: 16_000.0  # ~16 GiB peak, the observed runaway
+        assert watcher._rss_over_limit() is True
+        watcher._rss_reader = lambda: 1024.0  # a healthy working set
+        assert watcher._rss_over_limit() is False
+
     def test_rss_limit_clears_runs_batch_on_next_quiet_window(self):
         indexer = _mock_indexer()
         watcher = CodeWatcher(indexer)
@@ -986,6 +1003,86 @@ class TestBurstCoalescing:
         with patch("agent.watcher.WATCHER_MAX_RSS_MB", 10):
             watcher._on_burst_quiet()
 
+        deadline = time.monotonic() + 2
+        while indexer.index_file.call_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        indexer.index_file.assert_called_once_with("/ws/a.py")
+
+    def test_default_rss_reads_current_VmRSS_not_ru_maxrss_peak(self, tmp_path, monkeypatch):
+        # Regression: ru_maxrss is a peak (never falls). A huge historical
+        # peak with a low CURRENT VmRSS must read low, or the guard would
+        # defer forever until restart.
+        status = tmp_path / "status"
+        status.write_text("VmPeak:\t99999999 kB\nVmRSS:\t     1024 kB\n", encoding="utf-8")
+
+        import resource
+
+        class _Usage:
+            ru_maxrss = 16_000_000  # ~16 GiB peak in KB on Linux
+
+        monkeypatch.setattr(resource, "getrusage", lambda *a, **k: _Usage())
+        assert _default_rss_mb(str(status)) == pytest.approx(1.0)
+
+    def test_rss_from_proc_status_parses_kilobytes(self):
+        assert _rss_from_proc_status("Name:\tpytest\nVmRSS:\t  204800 kB\n") == pytest.approx(200.0)
+        assert _rss_from_proc_status("Name:\tpytest\n") is None
+
+    def test_default_rss_falls_back_to_resource_when_proc_status_missing(self, monkeypatch):
+        import resource
+
+        class _Usage:
+            ru_maxrss = 2048  # KB on Linux
+
+        monkeypatch.setattr(resource, "getrusage", lambda *a, **k: _Usage())
+        assert _default_rss_mb("/nonexistent/proc/status") == pytest.approx(2.0)
+
+    def test_per_file_handle_change_defers_when_rss_over_limit_and_recovers(self):
+        indexer = _mock_indexer()
+        watcher = CodeWatcher(indexer)
+        rss = {"value": 999_999.0}
+        watcher._rss_reader = lambda: rss["value"]
+
+        with patch("agent.watcher.WATCHER_MAX_RSS_MB", 10):
+            watcher._handle_change("/ws/main.py", "modify")
+            indexer.index_file.assert_not_called()
+            assert watcher._burst_pending == {"/ws/main.py"}
+            assert watcher._pending_actions["/ws/main.py"] == "modify"
+            assert watcher._burst_mode is True
+            with watcher._lock:
+                if watcher._burst_quiet_timer is not None:
+                    watcher._burst_quiet_timer.cancel()
+                    watcher._burst_quiet_timer = None
+
+        # Current RSS falls back: the next quiet window re-checks and runs it
+        # (not a permanent brake keyed on a historical peak).
+        rss["value"] = 1.0
+        with patch("agent.watcher.WATCHER_MAX_RSS_MB", 10):
+            watcher._on_burst_quiet()
+        deadline = time.monotonic() + 2
+        while indexer.index_file.call_count < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        indexer.index_file.assert_called_once_with("/ws/main.py")
+
+    def test_per_file_handle_change_delete_defers_when_rss_over_limit(self):
+        indexer = _mock_indexer()
+        watcher = CodeWatcher(indexer)
+        watcher._rss_reader = lambda: 999_999.0
+        with patch("agent.watcher.WATCHER_MAX_RSS_MB", 10):
+            watcher._handle_change("/ws/old.py", "delete")
+        indexer.delete_file.assert_not_called()
+        assert watcher._burst_pending == {"/ws/old.py"}
+        assert watcher._pending_actions["/ws/old.py"] == "delete"
+        with watcher._lock:
+            if watcher._burst_quiet_timer is not None:
+                watcher._burst_quiet_timer.cancel()
+                watcher._burst_quiet_timer = None
+
+    def test_maybe_run_or_defer_under_limit_still_runs_batch(self):
+        indexer = _mock_indexer()
+        watcher = CodeWatcher(indexer)
+        watcher._rss_reader = lambda: 1.0
+        with patch("agent.watcher.WATCHER_MAX_RSS_MB", 10):
+            watcher._maybe_run_or_defer({"/ws/a.py"})
         deadline = time.monotonic() + 2
         while indexer.index_file.call_count < 1 and time.monotonic() < deadline:
             time.sleep(0.01)

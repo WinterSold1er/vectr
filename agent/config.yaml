@@ -1001,6 +1001,17 @@ indexing:
     # naming the call and its elapsed time. Purely observational — the call
     # still completes normally; this only gives visibility into it.
     slow_call_warn_seconds: 5.0
+    # Hard bound on one dispatched vector-store call, applied by
+    # dispatch_chroma_async (asyncio.wait_for) and dispatch_chroma_sync
+    # (Future.result(timeout=...)). A wedged call (e.g. ChromaDB compacting
+    # a large collection) must fail its caller with a timeout instead of
+    # parking it — and every queued caller behind the single worker —
+    # indefinitely. The underlying worker thread itself cannot be killed
+    # from Python and keeps running fn until it returns; the timeout only
+    # unblocks the caller, which is what keeps /v1/status and other routes
+    # responsive. 30s is well above a healthy query/get (sub-second) and
+    # below the 47s+ compaction stalls this guards against.
+    dispatch_timeout_seconds: 30.0
 
   # Resource governor for bulk indexing (UPG-INDEX-RESOURCE-GOVERNOR).
   # Left unclamped, a full-workspace index runs the embed/upsert batch loop
@@ -1940,18 +1951,22 @@ watcher:
   # Keeps the batch from firing mid-storm and having to run again seconds
   # later for the next wave of edits from the same agent turn.
   burst_quiet_seconds: 15.0
-  # Optional self-limit (MB) on this process's own resident memory before a
-  # watcher-triggered batch re-index is allowed to run; 0 disables the check
-  # (default — the watcher never inspects memory unless a laptop operator
-  # opts in). When set and exceeded, the batch is deferred to the next quiet
-  # window and ONE warning line is logged instead of running — the collected
-  # paths are never dropped, just retried later. Reads this process's peak
-  # resident set size (stdlib `resource.getrusage`, no extra dependency);
-  # peak RSS is monotonically non-decreasing for the life of the process, so
-  # once tripped this acts as a standing "this process has run hot before,
-  # stop feeding it more embed work" brake rather than an instantaneous
-  # reading — deliberately conservative for a resource-safety guard.
-  max_rss_mb: 0
+  # Self-limit (MB) on this process's own resident memory before a
+  # watcher-triggered batch re-index is allowed to run; 0 disables the check.
+  # Enabled by default at 8192: a healthy workspace (embedding model +
+  # ChromaDB + corpus) stays well under that, while the runaway indexing
+  # peaks that motivated this guard reached ~16 GiB — the threshold is set
+  # between the two so normal indexing is not deferred but a process that
+  # has already run away stops being fed more embed work. When exceeded,
+  # the batch is deferred to the next quiet window and ONE warning line is
+  # logged instead of running — the collected paths are never dropped, just
+  # retried later. Reads this process's peak resident set size (stdlib
+  # `resource.getrusage`, no extra dependency); peak RSS is monotonically
+  # non-decreasing for the life of the process, so once tripped this acts as
+  # a standing "this process has run hot before, stop feeding it more embed
+  # work" brake rather than an instantaneous reading — deliberately
+  # conservative for a resource-safety guard.
+  max_rss_mb: 8192
 
 hooks:
   # UPG-HOOK-INJECT-OBSERVABILITY: when true, every hook-driven recall that

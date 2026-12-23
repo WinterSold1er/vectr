@@ -22,15 +22,40 @@ from agent.indexer import CodeIndexer, LANG_BY_EXT, EXCLUDED_DIRS
 logger = logging.getLogger(__name__)
 
 
-def _default_rss_mb() -> float | None:
-    """This process's peak resident set size in MB, or None if unavailable.
+def _rss_from_proc_status(text: str) -> float | None:
+    """Current RSS in MB from `/proc/self/status` text (`VmRSS: <kB> kB`).
 
-    Uses the stdlib `resource` module (no extra dependency) — unavailable on
-    Windows, in which case the self-limit degrades to a no-op (never blocks a
-    batch). `ru_maxrss` is a PEAK value, monotonically non-decreasing for the
-    life of the process — see `watcher.max_rss_mb` in config.yaml for why that
-    is an acceptable (deliberately conservative) reading for this guard.
+    This is a *current* reading: it falls as memory is freed, unlike the
+    peak `ru_maxrss` below. Returns None when no VmRSS line is present.
     """
+    for line in text.splitlines():
+        if line.startswith("VmRSS:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1]) / 1024
+                except ValueError:
+                    return None
+    return None
+
+
+def _default_rss_mb(status_path: str = "/proc/self/status") -> float | None:
+    """This process's *current* resident set size in MB, or None if unavailable.
+
+    Linux first: `/proc/self/status` VmRSS is current, so a process that once
+    spiked (and then freed memory) recovers instead of being deferred
+    forever. Fallback (no /proc, e.g. macOS/Windows): stdlib `resource`
+    `ru_maxrss` — a PEAK value, monotonically non-decreasing — only as a
+    last resort, since no stdlib current-RSS reading exists there and adding
+    a dependency (psutil) for this guard is not warranted. Unavailable
+    entirely degrades to a no-op (never blocks a batch).
+    """
+    try:
+        rss_mb = _rss_from_proc_status(Path(status_path).read_text(encoding="utf-8"))
+    except OSError:
+        rss_mb = None
+    if rss_mb is not None:
+        return rss_mb
     try:
         import resource
         import sys
@@ -309,6 +334,28 @@ class CodeWatcher(FileSystemEventHandler):
             self._schedule_change(dest, "move")
 
     def _handle_change(self, path: str, action: str = "modify") -> None:
+        # Per-file path must honour the same RSS guard as the burst batch
+        # path (_maybe_run_or_defer). Deferring retains the path + action in
+        # the burst pending set and re-arms the quiet timer, which re-checks
+        # the *current* RSS on the next window — so pressure clearing lets
+        # the change run, rather than dropping it or braking forever.
+        if self._rss_over_limit():
+            try:
+                rss = self._rss_reader()
+            except Exception:
+                rss = None
+            logger.warning(
+                "watcher: RSS %.0fMB exceeds watcher.max_rss_mb=%d — deferring "
+                "per-file re-index of %s to the next quiet window",
+                rss or 0.0, WATCHER_MAX_RSS_MB, path,
+            )
+            with self._lock:
+                self._debounce_pending_paths.discard(path)
+                self._pending_actions[path] = action
+                self._burst_pending.add(path)
+                self._burst_mode = True
+            self._reset_burst_quiet_timer()
+            return
         with self._lock:
             self._debounce_pending_paths.discard(path)
             self._pending_actions.pop(path, None)

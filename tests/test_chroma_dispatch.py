@@ -231,6 +231,69 @@ class TestDispatchExceptionPropagation:
 
 
 # ---------------------------------------------------------------------------
+# Dispatch timeouts: one wedged vector-store call must not park its caller
+# forever behind the single-worker executor.
+# ---------------------------------------------------------------------------
+
+class TestDispatchTimeouts:
+    def _slow(self, seconds: float):
+        def _fn():
+            time.sleep(seconds)
+            return "done"
+        return _fn
+
+    def test_sync_timeout_unblocks_caller_with_timeout_error(self) -> None:
+        service = MagicMock()
+        service._chroma_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-sync-timeout")
+        try:
+            start = time.monotonic()
+            with pytest.raises(TimeoutError, match="timed out"):
+                dispatch_chroma_sync(service, self._slow(0.6), timeout=0.05)
+            assert time.monotonic() - start < 0.4  # caller not parked for the full 0.6s
+        finally:
+            service._chroma_executor.shutdown(wait=True)
+
+    def test_sync_returns_value_when_within_timeout(self) -> None:
+        service = MagicMock()
+        service._chroma_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-sync-ok")
+        try:
+            assert dispatch_chroma_sync(service, lambda: 42, timeout=5.0) == 42
+        finally:
+            service._chroma_executor.shutdown(wait=True)
+
+    async def test_async_timeout_unblocks_caller_with_timeout_error(self) -> None:
+        service = MagicMock()
+        service._chroma_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-async-timeout")
+        try:
+            start = time.monotonic()
+            with pytest.raises(TimeoutError, match="timed out"):
+                await dispatch_chroma_async(service, self._slow(0.6), timeout=0.05)
+            assert time.monotonic() - start < 0.4
+        finally:
+            service._chroma_executor.shutdown(wait=True)
+
+    async def test_async_returns_value_when_within_timeout(self) -> None:
+        service = MagicMock()
+        service._chroma_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-async-ok")
+        try:
+            assert await dispatch_chroma_async(service, lambda: "ok", timeout=5.0) == "ok"
+        finally:
+            service._chroma_executor.shutdown(wait=True)
+
+    async def test_async_uses_configured_default_timeout(self, monkeypatch) -> None:
+        import agent.chroma_dispatch as cd
+
+        monkeypatch.setattr(cd, "_CHROMA_DISPATCH_TIMEOUT_SECONDS", 0.05)
+        service = MagicMock()
+        service._chroma_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-async-default")
+        try:
+            with pytest.raises(TimeoutError, match="timed out"):
+                await dispatch_chroma_async(service, self._slow(0.6))
+        finally:
+            service._chroma_executor.shutdown(wait=True)
+
+
+# ---------------------------------------------------------------------------
 # Working-memory (notes-collection) request paths dispatch off-loop
 # ---------------------------------------------------------------------------
 

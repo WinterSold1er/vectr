@@ -170,6 +170,41 @@ def test_search_happy_path(client) -> None:
     assert "chunks_searched" in data
 
 
+def test_search_dispatch_timeout_returns_503_chroma_dispatch_timeout(client) -> None:
+    """Route-level: when the Chroma dispatch raises TimeoutError, the
+    /v1/search handler must map it to 503 with error=chroma_dispatch_timeout
+    (not 500 search_failed) — exercised through the real HTTP route, not by
+    calling the helper in isolation."""
+    from unittest.mock import AsyncMock
+
+    with patch(
+        "app.routes.dispatch_chroma_async",
+        new=AsyncMock(side_effect=TimeoutError("dispatch timed out after 30s")),
+    ):
+        resp = client.post("/v1/search", json={"query": "JWT token validation"})
+
+    assert resp.status_code == 503
+    detail = resp.json()["detail"]
+    assert detail["error"] == "chroma_dispatch_timeout"
+    assert "dispatch timed out" in detail["detail"]
+
+
+def test_fetch_dispatch_timeout_returns_503_chroma_dispatch_timeout(client) -> None:
+    """Same route-level mapping on a second dispatch call site (/v1/fetch)."""
+    from unittest.mock import AsyncMock
+
+    with patch(
+        "app.routes.dispatch_chroma_async",
+        new=AsyncMock(side_effect=TimeoutError("dispatch timed out after 30s")),
+    ):
+        resp = client.post("/v1/fetch", json={"ids": ["chunk-1"]})
+
+    assert resp.status_code == 503
+    detail = resp.json()["detail"]
+    assert detail["error"] == "chroma_dispatch_timeout"
+    assert "dispatch timed out" in detail["detail"]
+
+
 def test_search_result_has_score_source_field(client) -> None:
     """UPG-SCORE-DISPLAY-MIXED-SCALE: every REST search result must carry an
     additive `score_source` field ("reranker" | "dense") naming which scale
@@ -407,6 +442,46 @@ def test_index_does_not_block_concurrent_status(client) -> None:
     assert status_resp.status_code == 200
     assert elapsed < 1.0, f"/v1/status took {elapsed:.2f}s while /v1/index was running"
     assert results["resp"].status_code == 200
+
+
+def test_status_does_not_block_concurrent_health(client) -> None:
+    """GET /v1/status runs svc.status() off the event loop (run_in_threadpool,
+    like /v1/index): svc.status() opens several sqlite connections, and a
+    blocked call must never starve the loop so that an unrelated request
+    (here /v1/health) stalls behind it."""
+    svc = client.app.state.service
+    entered = threading.Event()
+    release = threading.Event()
+    status_value = svc.status.return_value
+
+    def slow_status():
+        entered.set()
+        assert release.wait(timeout=5), "test never released the slow status call"
+        return status_value
+
+    svc.status.side_effect = slow_status
+
+    results: dict[str, object] = {}
+
+    def do_status() -> None:
+        results["resp"] = client.get("/v1/status")
+
+    t = threading.Thread(target=do_status)
+    t.start()
+    assert entered.wait(timeout=2), "slow /v1/status handler never started"
+
+    t0 = time.monotonic()
+    health_resp = client.get("/v1/health")
+    elapsed = time.monotonic() - t0
+
+    release.set()
+    t.join(timeout=5)
+
+    assert health_resp.status_code == 200
+    assert elapsed < 1.0, f"/v1/health took {elapsed:.2f}s while /v1/status was blocked"
+    assert results["resp"].status_code == 200
+    assert results["resp"].json()["indexed_files"] == 12
+    assert "processing_ms" in results["resp"].json()
 
 
 def test_mcp_tools_call_does_not_block_concurrent_status(client) -> None:

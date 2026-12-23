@@ -18,6 +18,7 @@ import them from there.
 from __future__ import annotations
 
 import time
+import threading
 from typing import Any
 
 import httpx
@@ -228,6 +229,25 @@ class RemoteEmbedProvider:
     _MAX_RETRY_SECONDS = 60.0       # also the clamp on a server's own Retry-After (D1)
     _MAX_REPORTED_BODY = 200        # how much of an error body is quoted
     _MAX_REPORTED_DETAIL = 300
+    # Circuit breaker (UPG-EMBED-CIRCUIT-BREAKER): a permanent billing/auth
+    # failure (HTTP 400 `code=Arrearage`, 402 Payment Required — the account
+    # is out of credit, so every retry fails identically) or a retry chain
+    # spent entirely on throttling/5xx/transport errors opens the breaker
+    # for this many seconds. While open,
+    # `embed()` fails fast without issuing HTTP — otherwise every caller
+    # (index_workspace, the watcher, the deferred purpose pass) re-discovers
+    # the same failure independently. Override with
+    # VECTR_EMBED_BREAKER_COOLDOWN_SECONDS.
+    _BREAKER_COOLDOWN_SECONDS = 120.0
+    # Error-body `code` prefixes that mark a 4xx as permanent (the credential
+    # or the account, not the request): 401/403 are permanent by status
+    # alone. Deliberately NOT here: request-local codes such as
+    # `InvalidParameter` — a malformed batch must not suppress later, valid
+    # calls.
+    _PERMANENT_ERROR_CODE_PREFIXES = (
+        "arrearage", "invalidapikey", "invalid_api_key", "unauthorized",
+        "accessdenied", "authentication",
+    )
 
     _PROVIDER_LABEL = ""            # "Google" — transport failures and normalization
     _ERROR_PREFIX = ""              # "Google batchEmbedContents" — HTTP and reply failures
@@ -270,6 +290,13 @@ class RemoteEmbedProvider:
         )
         self._base_url = self._resolve_base_url(base_url or cfg.get("base_url"))
         self._batch_limit = self._batch_limit_for(self._model)
+        # Circuit-breaker state. `_breaker_open_until` is a `time.monotonic()`
+        # deadline (0 = closed); `_breaker_probe_in_flight` admits exactly
+        # one half-open probe once the deadline passes.
+        self._breaker_lock = threading.Lock()
+        self._breaker_open_until: float = 0.0
+        self._breaker_probe_in_flight = False
+        self._breaker_reason = ""
 
     # -- EmbedProvider protocol ------------------------------------------------
 
@@ -283,17 +310,108 @@ class RemoteEmbedProvider:
         return self._embed(texts, "query")
 
     def _embed(self, texts: list[str], kind: str) -> list[list[float]]:
-        vectors: list[list[float]] = []
-        budget = _embed_chars_per_second()
-        for start in range(0, len(texts), self._batch_limit):
-            batch = texts[start:start + self._batch_limit]
-            vectors.extend(self._embed_batch(batch, kind))
-            # Hold the request rate under the key's quota: pause for as long as this
-            # batch's payload would take at the configured chars/second. Only a
-            # batch with a follower is paced — the last one has nothing to protect.
-            if start + self._batch_limit < len(texts):
-                time.sleep(min(self._MAX_RETRY_SECONDS, sum(len(t) for t in batch) / budget))
+        if not texts:
+            # Empty batch: no HTTP is issued, so it proves nothing about
+            # upstream health. Return without touching breaker state — in
+            # particular it must not claim the half-open probe slot or
+            # close a half-open breaker via _record_breaker_success.
+            return []
+        self._breaker_gate()
+        try:
+            vectors: list[list[float]] = []
+            budget = _embed_chars_per_second()
+            for start in range(0, len(texts), self._batch_limit):
+                batch = texts[start:start + self._batch_limit]
+                vectors.extend(self._embed_batch(batch, kind))
+                # Hold the request rate under the key's quota: pause for as long as this
+                # batch's payload would take at the configured chars/second. Only a
+                # batch with a follower is paced — the last one has nothing to protect.
+                if start + self._batch_limit < len(texts):
+                    time.sleep(min(self._MAX_RETRY_SECONDS, sum(len(t) for t in batch) / budget))
+        except Exception:
+            # A failed half-open probe must not leave the probe slot claimed
+            # forever. Permanent/exhausted failures already re-opened the
+            # breaker via `_trip_breaker` (which clears the flag itself);
+            # any other failure just releases the slot so the next call may
+            # probe again once the deadline has passed.
+            with self._breaker_lock:
+                self._breaker_probe_in_flight = False
+            raise
+        self._record_breaker_success()
         return vectors
+
+    # -- circuit breaker -------------------------------------------------------
+
+    def _breaker_cooldown_seconds(self) -> float:
+        """Cooldown before a half-open probe, VECTR_EMBED_BREAKER_COOLDOWN_SECONDS
+        over the class constant. A misconfigured value falls back to the
+        constant rather than parking indexing for hours or disabling the
+        breaker by accident."""
+        import os
+
+        raw = os.environ.get("VECTR_EMBED_BREAKER_COOLDOWN_SECONDS")
+        if not raw:
+            return self._BREAKER_COOLDOWN_SECONDS
+        try:
+            value = float(raw)
+        except ValueError:
+            return self._BREAKER_COOLDOWN_SECONDS
+        if value != value or value in (float("inf"), float("-inf")):  # NaN / non-finite
+            return self._BREAKER_COOLDOWN_SECONDS
+        return min(3600.0, max(0.0, value))
+
+    def _is_permanent_error(self, response) -> bool:
+        """A 4xx that retrying cannot fix: a rejected credential (401/403 by
+        status), a billing state (402 Payment Required, by status alone), or
+        a body `code` naming billing/auth state (``Arrearage``,
+        ``InvalidApiKey``, …). Request-local codes — ``InvalidParameter``
+        above all — return False so a malformed batch never trips the
+        breaker for unrelated later calls."""
+        if response.status_code in (401, 402, 403):
+            return True
+        if not 400 <= response.status_code < 500:
+            return False
+        code = str(self._error_fields(response).get("code") or "").strip().lower()
+        return bool(code) and code.startswith(self._PERMANENT_ERROR_CODE_PREFIXES)
+
+    def _breaker_gate(self) -> None:
+        """Fail fast while the breaker is open; admit exactly one probe once
+        the cooldown has elapsed (half-open)."""
+        with self._breaker_lock:
+            if self._breaker_open_until <= 0:
+                return
+            now = time.monotonic()
+            if now < self._breaker_open_until:
+                remaining = self._breaker_open_until - now
+                raise RuntimeError(
+                    f"{self._PROVIDER_LABEL} embeddings circuit breaker is open "
+                    f"for {self._model} (last error: {self._breaker_reason}); "
+                    f"retry in {remaining:.0f}s"
+                )
+            if self._breaker_probe_in_flight:
+                raise RuntimeError(
+                    f"{self._PROVIDER_LABEL} embeddings circuit breaker is open "
+                    f"for {self._model} (last error: {self._breaker_reason}); "
+                    f"a half-open probe is already in flight"
+                )
+            self._breaker_probe_in_flight = True
+
+    def _trip_breaker(self, reason: str) -> None:
+        """Open (or re-open, after a failed probe) the breaker."""
+        with self._breaker_lock:
+            self._breaker_open_until = time.monotonic() + self._breaker_cooldown_seconds()
+            self._breaker_probe_in_flight = False
+            self._breaker_reason = reason
+
+    def _record_breaker_success(self) -> None:
+        """A successful half-open probe closes the breaker. Ordinary calls
+        made while it was closed never claimed the probe slot, so they
+        touch nothing."""
+        with self._breaker_lock:
+            if self._breaker_probe_in_flight:
+                self._breaker_open_until = 0.0
+                self._breaker_probe_in_flight = False
+                self._breaker_reason = ""
 
     def _embed_batch(self, texts: list[str], kind: str) -> list[list[float]]:
         """One request for at most `_batch_limit` texts, retried until the attempts
@@ -313,6 +431,14 @@ class RemoteEmbedProvider:
                 if attempt < self._MAX_ATTEMPTS:
                     time.sleep(self._backoff(attempt))
                     continue
+                # Transport failures that spent every attempt are the same
+                # call-level story as an exhausted 429/5xx chain: trip the
+                # breaker so later callers fail fast instead of each
+                # re-running the full retry chain against a dead endpoint.
+                self._trip_breaker(
+                    f"transport error {self._redact(str(exc))} "
+                    f"(attempt {attempt}/{self._MAX_ATTEMPTS})"
+                )
                 raise RuntimeError(
                     f"{self._PROVIDER_LABEL} embeddings request for {self._model} failed: "
                     f"{self._redact(str(exc))}"
@@ -324,6 +450,19 @@ class RemoteEmbedProvider:
                 continue
 
             if response.status_code != 200:
+                # Permanent billing/auth errors fail identically on retry, and
+                # a throttle/5xx chain that spent all its attempts is the
+                # same story at the call level: stop issuing HTTP for this
+                # provider until the cooldown passes.
+                if self._is_permanent_error(response) or (
+                    attempt >= self._MAX_ATTEMPTS
+                    and (self._is_throttled(response) or response.status_code >= 500)
+                ):
+                    code = self._error_fields(response).get("code") or response.reason_phrase
+                    self._trip_breaker(
+                        f"HTTP {response.status_code} code={code} "
+                        f"(attempt {attempt}/{self._MAX_ATTEMPTS})"
+                    )
                 raise self._http_error(response, attempt)
 
             try:

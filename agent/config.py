@@ -929,6 +929,7 @@ _vsb_cfg: dict[str, Any] = _idx_cfg["vector_store_bridge"]
 
 INDEXING_VECTOR_STORE_DISPATCH_MAX_WORKERS: int = int(_vsb_cfg["dispatch_max_workers"])
 INDEXING_VECTOR_STORE_SLOW_CALL_WARN_SECONDS: float = float(_vsb_cfg["slow_call_warn_seconds"])
+INDEXING_VECTOR_STORE_DISPATCH_TIMEOUT_SECONDS: float = float(_vsb_cfg["dispatch_timeout_seconds"])
 
 # Bulk-indexing resource governor: priority clamp + duty-cycle pacing +
 # checkpoint cadence (UPG-INDEX-RESOURCE-GOVERNOR).

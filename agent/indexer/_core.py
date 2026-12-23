@@ -217,6 +217,12 @@ class CodeIndexer:
         )
         self._purpose_pending_lock = threading.Lock()
         self._purpose_pending_count = 0
+        # Latest-wins coalescing slot for `_schedule_deferred_purpose_pass`:
+        # while a pass is pending/running, a new request REPLACES this one
+        # retained `(chunks, governed, file_mtimes)` instead of enqueueing
+        # another closure capturing a full corpus (see the schedule method).
+        # None when no request is waiting behind the current pass.
+        self._purpose_latest_pending: tuple | None = None
         # Guards `_save_mtime_cache`'s file write. Before UPG-PURPOSE-PASS-
         # DEFERRAL, every mtime-cache write happened on the single thread
         # running `index_workspace()`/`index_file()` — never concurrently.
@@ -1017,8 +1023,40 @@ class CodeIndexer:
         UPG-PURPOSE-RESUME-HOLE's investigation, where a deferred pass lost
         between a content checkpoint and its own end-of-run purpose pass
         left the gap permanent under the pre-fix code)."""
+        # Coalescing (UPG-PURPOSE-QUEUE-BOUND): if a pass is already
+        # pending or running, do NOT submit another closure — each one
+        # captures the whole `all_chunks + gap_chunks` corpus, and the
+        # executor's queue is unbounded, so a stuck pass (e.g. a 429-retrying
+        # embed) queued one full-corpus list per `index_workspace()` call.
+        # Instead retain only the LATEST request in a single slot; when the
+        # current pass finishes, that slot is submitted once. Requests that
+        # lose the latest-wins race are not checkpointed anywhere — their
+        # files simply stay uncheckpointed in `purpose_cache.json` and the
+        # next ordinary run re-detects them as a gap, exactly as a failed
+        # pass does today. Checkpointing therefore still happens only
+        # inside `_upsert_purpose_vectors`, on real completion.
         with self._purpose_pending_lock:
+            if self._purpose_pending_count > 0:
+                self._purpose_latest_pending = (chunks, governed, file_mtimes)
+                logger.debug(
+                    "Deferred purpose pass coalesced: retaining latest request "
+                    "behind the %d pending pass(es)", self._purpose_pending_count,
+                )
+                return
             self._purpose_pending_count += 1
+        self._submit_purpose_pass(chunks, governed, file_mtimes)
+
+    def _submit_purpose_pass(
+        self,
+        chunks: list[CodeChunk],
+        governed: bool,
+        file_mtimes: dict[str, float] | None = None,
+    ) -> None:
+        """Submit ONE deferred purpose pass (caller must already have
+        incremented `_purpose_pending_count`). On completion, if a
+        coalesced latest request was retained while this pass ran, submit
+        it next — the hand-off happens under the pending lock, so
+        `purpose_vectors_pending` never flickers to False between passes."""
 
         def _run() -> None:
             try:
@@ -1033,8 +1071,32 @@ class CodeIndexer:
             finally:
                 with self._purpose_pending_lock:
                     self._purpose_pending_count -= 1
+                    latest = self._purpose_latest_pending
+                    self._purpose_latest_pending = None
+                    if latest is not None:
+                        self._purpose_pending_count += 1
+                if latest is not None:
+                    self._submit_purpose_pass(*latest)
 
-        self._purpose_executor.submit(_run)
+        try:
+            self._purpose_executor.submit(_run)
+        except Exception:
+            # Submit failed (e.g. executor shut down): no closure will ever
+            # run, so the `finally` above will never decrement the count the
+            # caller already incremented. Roll it back here, otherwise
+            # `_purpose_pending_count` sticks at 1 and every later schedule
+            # coalesces into a slot that never drains. The request itself is
+            # dropped, not checkpointed — its files stay uncheckpointed in
+            # `purpose_cache.json` and the next ordinary run re-detects them
+            # as a gap, exactly like a coalesced drop / failed pass.
+            with self._purpose_pending_lock:
+                self._purpose_pending_count -= 1
+            logger.warning(
+                "Deferred purpose pass could not be submitted; pending count "
+                "rolled back — files will be re-detected as a purpose gap on "
+                "the next run",
+                exc_info=True,
+            )
 
     # ------------------------------------------------------------------
     # mtime cache — tracks file modification times for incremental indexing

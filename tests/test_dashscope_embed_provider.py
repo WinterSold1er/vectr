@@ -43,7 +43,8 @@ class _Response:
         self.headers = headers or {}
         self.text = text
         self.reason_phrase = {
-            200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+            200: "OK", 400: "Bad Request", 401: "Unauthorized", 402: "Payment Required",
+            403: "Forbidden",
             404: "Not Found", 429: "Too Many Requests",
             500: "Internal Server Error", 502: "Bad Gateway",
             503: "Service Unavailable", 504: "Gateway Timeout",
@@ -830,3 +831,178 @@ class TestFactoryRouting:
 
     def test_the_package_reexports_the_dashscope_provider(self) -> None:
         assert PackageDashScopeEmbedProvider is DashScopeEmbedProvider
+
+
+class TestEmbedCircuitBreaker:
+    """Circuit breaker on RemoteEmbedProvider: a permanent billing/auth
+    failure (e.g. HTTP 400 ``code=Arrearage`` — the account is out of credit
+    and every retry fails identically) or an exhausted throttle/5xx retry
+    chain must stop the provider from issuing further HTTP calls for a
+    cooldown window, instead of every caller re-discovering the same failure.
+    Parameter errors (``InvalidParameter``) are request-local and must never
+    trip it. After the cooldown a single half-open probe is allowed; success
+    closes the breaker, failure re-opens it."""
+
+    def _arrearage(self):
+        return _Response(400, payload={"code": "Arrearage", "message": "Account is in arrears",
+                                        "request_id": "req-arrearage"})
+
+    def test_arrearage_opens_breaker_and_next_embed_makes_no_http_call(
+        self, isolated, monkeypatch
+    ) -> None:
+        post = _FakePost([self._arrearage()])
+        monkeypatch.setattr(httpx, "post", post)
+        provider = _provider()
+
+        with pytest.raises(RuntimeError, match="Arrearage"):
+            provider.embed(["a"])
+        assert len(post.calls) == 1
+
+        with pytest.raises(RuntimeError) as excinfo:
+            provider.embed(["b"])
+        assert len(post.calls) == 1  # fast-failed: no second HTTP attempt
+        assert "circuit breaker" in str(excinfo.value).lower()
+        assert "Arrearage" in str(excinfo.value)
+
+    def test_invalid_parameter_does_not_open_breaker(self, isolated, monkeypatch) -> None:
+        post = _FakePost([
+            _Response(400, payload={"code": "InvalidParameter", "message": "texts is empty",
+                                    "request_id": "req-400"}),
+            _Response(payload=_vectors([[1.0, 0.0]])),
+        ])
+        monkeypatch.setattr(httpx, "post", post)
+        provider = _provider()
+
+        with pytest.raises(RuntimeError, match="InvalidParameter"):
+            provider.embed(["a"])
+        assert provider.embed(["b"]) == [[1.0, 0.0]]
+        assert len(post.calls) == 2  # parameter errors never suppress retries
+
+    def test_rejected_key_opens_breaker(self, isolated, monkeypatch) -> None:
+        post = _FakePost([_Response(401, payload={"code": "InvalidApiKey",
+                                                  "message": "Invalid API-key provided",
+                                                  "request_id": "req-401"})])
+        monkeypatch.setattr(httpx, "post", post)
+        provider = _provider()
+
+        with pytest.raises(RuntimeError, match="InvalidApiKey"):
+            provider.embed(["a"])
+        with pytest.raises(RuntimeError) as excinfo:
+            provider.embed(["b"])
+        assert len(post.calls) == 1
+        assert "circuit breaker" in str(excinfo.value).lower()
+
+    def test_exhausted_429_chain_opens_breaker(self, isolated, monkeypatch) -> None:
+        post = _FakePost([_Response(429, payload={"code": "Throttling.RateQuota",
+                                                  "message": "Too many requests",
+                                                  "request_id": "req-429"})
+                          for _ in range(DashScopeEmbedProvider._MAX_ATTEMPTS)])
+        monkeypatch.setattr(httpx, "post", post)
+        sleeps: list[float] = []
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+        provider = _provider()
+
+        with pytest.raises(RuntimeError):
+            provider.embed(["a"])
+        assert len(post.calls) == DashScopeEmbedProvider._MAX_ATTEMPTS
+        assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0]
+
+        with pytest.raises(RuntimeError) as excinfo:
+            provider.embed(["b"])
+        assert len(post.calls) == DashScopeEmbedProvider._MAX_ATTEMPTS  # no new chain
+        assert "circuit breaker" in str(excinfo.value).lower()
+
+    def test_half_open_probe_success_closes_breaker(self, isolated, monkeypatch) -> None:
+        post = _FakePost([
+            self._arrearage(),
+            _Response(payload=_vectors([[1.0, 0.0]])),
+            _Response(payload=_vectors([[0.0, 1.0]])),
+        ])
+        monkeypatch.setattr(httpx, "post", post)
+        provider = _provider()
+        with pytest.raises(RuntimeError, match="Arrearage"):
+            provider.embed(["a"])
+
+        # Cooldown elapsed: exactly one probe is allowed through.
+        provider._breaker_open_until = time.monotonic() - 1.0
+        assert provider.embed(["b"]) == [[1.0, 0.0]]
+        assert len(post.calls) == 2
+
+        # Breaker closed again: ordinary calls go straight out.
+        assert provider.embed(["c"]) == [[0.0, 1.0]]
+        assert len(post.calls) == 3
+
+    def test_half_open_probe_failure_reopens_breaker(self, isolated, monkeypatch) -> None:
+        post = _FakePost([self._arrearage(), self._arrearage()])
+        monkeypatch.setattr(httpx, "post", post)
+        provider = _provider()
+        with pytest.raises(RuntimeError, match="Arrearage"):
+            provider.embed(["a"])
+
+        provider._breaker_open_until = time.monotonic() - 1.0
+        with pytest.raises(RuntimeError, match="Arrearage"):
+            provider.embed(["b"])  # the probe itself, still billed-blocked
+        assert len(post.calls) == 2
+
+        with pytest.raises(RuntimeError) as excinfo:
+            provider.embed(["c"])
+        assert len(post.calls) == 2  # re-opened: fast-fail again
+        assert "circuit breaker" in str(excinfo.value).lower()
+
+    def test_402_payment_required_opens_breaker_by_status_alone(self, isolated, monkeypatch) -> None:
+        # 402 is a billing state (out of credit / payment required): retrying
+        # fails identically, so it trips by status even with a generic body.
+        post = _FakePost([_Response(402, payload={"code": "InsufficientBalance",
+                                                  "message": "insufficient balance",
+                                                  "request_id": "req-402"})])
+        monkeypatch.setattr(httpx, "post", post)
+        provider = _provider()
+        with pytest.raises(RuntimeError, match="InsufficientBalance"):
+            provider.embed(["a"])
+        assert len(post.calls) == 1
+        with pytest.raises(RuntimeError) as excinfo:
+            provider.embed(["b"])
+        assert len(post.calls) == 1
+        assert "circuit breaker" in str(excinfo.value).lower()
+
+    def test_exhausted_transport_failures_open_breaker(self, isolated, monkeypatch) -> None:
+        post = _FakePost([httpx.ConnectError("network unreachable")
+                          for _ in range(DashScopeEmbedProvider._MAX_ATTEMPTS)])
+        monkeypatch.setattr(httpx, "post", post)
+        monkeypatch.setattr(time, "sleep", lambda *_: None)
+        provider = _provider()
+        with pytest.raises(RuntimeError, match="network unreachable"):
+            provider.embed(["a"])
+        assert len(post.calls) == DashScopeEmbedProvider._MAX_ATTEMPTS
+        with pytest.raises(RuntimeError) as excinfo:
+            provider.embed(["b"])
+        assert len(post.calls) == DashScopeEmbedProvider._MAX_ATTEMPTS
+        assert "circuit breaker" in str(excinfo.value).lower()
+
+    def test_empty_batch_in_half_open_does_not_close_breaker(self, isolated, monkeypatch) -> None:
+        # An empty batch issues no HTTP, so it proves nothing about upstream
+        # health: it must return [] without claiming the probe slot or
+        # closing a half-open breaker. The next real call still probes.
+        post = _FakePost([_Response(payload=_vectors([[1.0, 0.0]]))])
+        monkeypatch.setattr(httpx, "post", post)
+        provider = _provider()
+        provider._breaker_open_until = time.monotonic() - 1.0  # cooldown elapsed
+        assert provider.embed([]) == []
+        assert provider.embed_query([]) == []
+        assert post.calls == []
+        assert provider._breaker_probe_in_flight is False
+        assert provider._breaker_open_until > 0  # still half-open, not closed
+        # A real (non-empty) call is still admitted as the probe and closes it.
+        assert provider.embed(["a"]) == [[1.0, 0.0]]
+        assert provider._breaker_open_until == 0.0
+
+    def test_embed_query_is_also_gated_by_an_open_breaker(self, isolated, monkeypatch) -> None:
+        post = _FakePost([self._arrearage()])
+        monkeypatch.setattr(httpx, "post", post)
+        provider = _provider()
+        with pytest.raises(RuntimeError, match="Arrearage"):
+            provider.embed(["a"])
+        with pytest.raises(RuntimeError) as excinfo:
+            provider.embed_query(["q"])
+        assert len(post.calls) == 1
+        assert "circuit breaker" in str(excinfo.value).lower()

@@ -41,6 +41,7 @@ from typing import Any, Callable, TypeVar
 
 from agent.config import (
     INDEXING_VECTOR_STORE_SLOW_CALL_WARN_SECONDS as _CHROMA_SLOW_CALL_WARN_SECONDS,
+    INDEXING_VECTOR_STORE_DISPATCH_TIMEOUT_SECONDS as _CHROMA_DISPATCH_TIMEOUT_SECONDS,
 )
 
 T = TypeVar("T")
@@ -77,7 +78,9 @@ def _executor_of(service: Any) -> ThreadPoolExecutor | None:
     return executor if isinstance(executor, ThreadPoolExecutor) else None
 
 
-def dispatch_chroma_sync(service: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+def dispatch_chroma_sync(
+    service: Any, fn: Callable[..., T], *args: Any, timeout: float | None = None, **kwargs: Any
+) -> T:
     """Run ``fn(*args, **kwargs)`` on ``service``'s dedicated vector-store
     executor and block until it completes.
 
@@ -88,14 +91,29 @@ def dispatch_chroma_sync(service: Any, fn: Callable[..., T], *args: Any, **kwarg
     already off-loop, calling ``fn`` in place when no dedicated executor is
     attached (test doubles) is safe — it never touches an event-loop thread
     either way.
+
+    Bounded by ``timeout`` (default: `vector_store_bridge.
+    dispatch_timeout_seconds` in config.yaml): a wedged vector-store call
+    raises `TimeoutError` to the caller instead of parking it forever.
+    Python cannot kill the worker thread, so the call keeps running until
+    `fn` returns — the timeout only unblocks the caller.
     """
     executor = _executor_of(service)
     if executor is None:
         return fn(*args, **kwargs)
-    return executor.submit(fn, *args, **kwargs).result()
+    effective = _CHROMA_DISPATCH_TIMEOUT_SECONDS if timeout is None else timeout
+    try:
+        return executor.submit(fn, *args, **kwargs).result(timeout=effective)
+    except TimeoutError as exc:
+        raise TimeoutError(
+            f"chroma dispatch timed out after {effective:g}s — "
+            "the vector store call is still running on its worker thread"
+        ) from exc
 
 
-async def dispatch_chroma_async(service: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+async def dispatch_chroma_async(
+    service: Any, fn: Callable[..., T], *args: Any, timeout: float | None = None, **kwargs: Any
+) -> T:
     """Await ``fn(*args, **kwargs)`` off the calling coroutine's event-loop
     thread, without ever running it in place.
 
@@ -108,7 +126,24 @@ async def dispatch_chroma_async(service: Any, fn: Callable[..., T], *args: Any, 
     searcher state that a test double doesn't have.
 
     For async REST route handlers.
+
+    Bounded by ``timeout`` (default: `vector_store_bridge.
+    dispatch_timeout_seconds` in config.yaml) via `asyncio.wait_for`: a
+    wedged call raises `TimeoutError` instead of holding the request (and,
+    behind the single worker, every queued request) indefinitely. As with
+    the sync variant, the worker thread cannot be killed and `fn` keeps
+    running until it returns.
     """
     loop = asyncio.get_running_loop()
     executor = _executor_of(service)
-    return await loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs))
+    effective = _CHROMA_DISPATCH_TIMEOUT_SECONDS if timeout is None else timeout
+    try:
+        return await asyncio.wait_for(
+            loop.run_in_executor(executor, functools.partial(fn, *args, **kwargs)),
+            timeout=effective,
+        )
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            f"chroma dispatch timed out after {effective:g}s — "
+            "the vector store call is still running on its worker thread"
+        ) from exc
