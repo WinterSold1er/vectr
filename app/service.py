@@ -628,6 +628,13 @@ class VectrService:
                 embed_query_fn=self._indexer.embed_query_batch,
                 notes_chroma_client=self._indexer.chroma_client,
                 embed_model=self._indexer.embed_model,
+                # Same lock CodeIndexer serialises chunk writes under: the
+                # store shares this PersistentClient, so note upserts must
+                # take the same lock or they interleave with chunk writes.
+                chroma_write_lock=self._indexer._write_lock,
+                # Same operation gate: store Chroma reads drain with the
+                # indexer's close() instead of hitting a closed client.
+                operation_gate=self._indexer._operation_gate,
             )
         self._embedder_ready.set()
 
@@ -935,32 +942,80 @@ class VectrService:
         # this read then sees the event at its own end and tears them down
         # itself; whichever side observes the other's write cleans up.
         self._shutdown_requested.set()
-        if self._watcher is not None:
-            self._watcher.stop()
-        # Release the indexer's ChromaDB client (and the notes store's, which
-        # shares the same underlying client — see attach_embedder above).
-        # Without this, every VectrService that ever reaches phase 2 leaks a
-        # native worker-thread pool for the rest of the process's life.
+        # Shutdown order (d9aaa27 follow-up, reviewer-6 P0):
+        #   1. watcher.stop() — stops the observer and joins the in-flight
+        #      batch worker (bounded; see watcher.BATCH_JOIN_TIMEOUT_S).
+        #   2. Join the startup index thread (bounded) — it runs
+        #      index_workspace() under the shared write lock.
+        #   3. indexer.close() — rejects new writes, drains purpose passes
+        #      and any write still in flight, then closes the Chroma client
+        #      (which the notes store shares) and releases the indexer's
+        #      own flock. Only after this may the DB flock be released.
+        #   4. _chroma_executor_finalizer() — always runs (in `finally`),
+        #      even when indexer.close() raises, so the dispatch executor
+        #      never leaks. Its workers write notes under the same shared
+        #      write lock, so step 3's drain already waited for in-flight
+        #      remember() calls before the client closed.
+        #   5. Release this service's DB flock only if the indexer closed
+        #      (or there never was one). If indexer.close() raised, the
+        #      indexer may still be writing: keep the flock held — the
+        #      kernel drops it on process exit — rather than opening a
+        #      double-write window for a successor. Release is idempotent,
+        #      so a retried shutdown() can finish the job.
+        indexer_closed = self._indexer is None
         try:
+            if self._watcher is not None:
+                self._watcher.stop()
+            index_thread = getattr(self, "_index_thread", None)
+            if (
+                index_thread is not None
+                and index_thread.is_alive()
+                and index_thread is not threading.current_thread()
+            ):
+                index_thread.join(timeout=30.0)
+                if index_thread.is_alive():
+                    logger.warning(
+                        "shutdown: index thread did not finish within 30s; "
+                        "indexer close will drain its write via the shared write lock"
+                    )
             if self._indexer is not None:
-                self._indexer.close()
+                # close() returns False (not None) when teardown was
+                # deferred — called from a write/operation thread — in
+                # which case the indexer deliberately left its client and
+                # flock held. Only a True (or a legacy None from a test
+                # double) counts as closed; False keeps the service flock.
+                if self._indexer.close() is not False:
+                    indexer_closed = True
+                else:
+                    logger.warning(
+                        "shutdown: indexer.close() deferred (called from a "
+                        "write/operation thread); keeping the DB flock held "
+                        "for the outer shutdown path"
+                    )
+        except Exception:
+            logger.exception(
+                "shutdown: indexer teardown failed; keeping the DB flock held "
+                "so a successor cannot co-write a still-busy database"
+            )
         finally:
-            # Always release the DB single-owner lock even if indexer.close()
-            # raises — a leaked flock would block every restart until the
-            # process exits. Release is idempotent (shutdown may run twice).
-            db_lock = getattr(self, "_db_lock", None)
-            if db_lock is not None:
-                db_lock.release()
-        # Release the dedicated search/fetch vector-store-dispatch executor
-        # — created unconditionally in phase 1, so always present regardless
-        # of how far phase 2 got. Invoked through its finalizer (see
-        # __init__) rather than calling shutdown() directly so an explicit
-        # call here and the garbage-collection safety net can never both
-        # run: whichever fires first wins, the other is then a no-op.
-        # cancel_futures=True: any call still queued (not yet started) is
-        # dropped rather than waited out during shutdown; wait=False so
-        # shutdown itself never blocks on a call already in flight.
-        self._chroma_executor_finalizer()
+            # Always release the dedicated search/fetch vector-store-dispatch
+            # executor — created unconditionally in phase 1, so always
+            # present regardless of how far phase 2 got. Invoked through its
+            # finalizer (see __init__) rather than calling shutdown()
+            # directly so an explicit call here and the garbage-collection
+            # safety net can never both run: whichever fires first wins, the
+            # other is then a no-op. cancel_futures=True: any call still
+            # queued (not yet started) is dropped rather than waited out
+            # during shutdown; wait=False so shutdown itself never blocks
+            # on a call already in flight.
+            try:
+                self._chroma_executor_finalizer()
+            except Exception:
+                logger.exception("shutdown: chroma executor finalizer failed")
+            if indexer_closed:
+                db_lock = getattr(self, "_db_lock", None)
+                if db_lock is not None:
+                    db_lock.release()
 
     # ------------------------------------------------------------------
     # Call counters — all callers (parent + sub-agents) hit the same server,

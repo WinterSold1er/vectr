@@ -3475,13 +3475,25 @@ class TestPurposePassDeferral:
         assert indexer3.purpose_backfill_pending_files == 0
         indexer3.close()
 
-    def test_close_does_not_block_on_pending_deferred_pass(
+    def test_close_times_out_on_stuck_deferred_pass_and_retry_closes(
         self, tmp_path, monkeypatch,
     ) -> None:
+        # Supersedes the old "close() must return in <2s even with a stuck
+        # purpose pass" contract: reviewer-6 shutdown-drain requires
+        # close() to wait for an in-flight purpose pass before closing the
+        # client, so a stuck pass now blocks close() only up to
+        # CLOSE_DRAIN_TIMEOUT_S, then raises TimeoutError leaving client
+        # and flock held — a retry after the pass unblocks closes cleanly.
+        # (The old test leaked the stuck purpose thread on failure, which
+        # hung interpreter exit joining the non-daemon executor worker;
+        # release is therefore always set in `finally`.)
         import agent.indexer as idx_module
+        import agent.indexer._core as core_module
+        from agent.db_lock import DbLock, DbLockHeldError
         from agent.indexer import CodeIndexer
 
-        release = threading.Event()  # deliberately never set in this test
+        monkeypatch.setattr(core_module, "CLOSE_DRAIN_TIMEOUT_S", 1.0)
+        release = threading.Event()  # stuck until the test releases it
 
         class _StuckEmbedProvider:
             def embed(self, texts):
@@ -3496,17 +3508,38 @@ class TestPurposePassDeferral:
 
         make_py(tmp_path, "a.py", "def known_fn():\n    return 1\n")
         idx = CodeIndexer(workspace_root=str(tmp_path), db_path=str(tmp_path / "chroma"))
-        idx.index_workspace()
-        assert idx.purpose_vectors_pending is True
+        try:
+            idx.index_workspace()
+            assert idx.purpose_vectors_pending is True
 
-        start = time.time()
-        idx.close()
-        elapsed = time.time() - start
-        assert elapsed < 2.0, (
-            f"close() must not block on a stuck deferred purpose pass, took {elapsed:.2f}s"
-        )
+            outcome: dict = {}
 
-        release.set()  # unblock the background thread so it doesn't leak past the test
+            def run_close():
+                try:
+                    outcome["closed"] = idx.close()
+                except Exception as exc:
+                    outcome["error"] = exc
+
+            close_thread = threading.Thread(target=run_close)
+            close_thread.start()
+            # Draining: close() must still be waiting while the pass is stuck.
+            assert close_thread.is_alive()
+            time.sleep(0.3)
+            assert close_thread.is_alive()
+            close_thread.join(timeout=10)
+            assert not close_thread.is_alive(), "close() exceeded its drain bound"
+            assert isinstance(outcome.get("error"), TimeoutError), outcome
+            # Client and flock deliberately left held.
+            with pytest.raises(DbLockHeldError):
+                DbLock(idx._db_dir).acquire()
+        finally:
+            release.set()  # never leak the stuck purpose worker
+        # The pass now completes (including its duty-cycle pace sleep after
+        # the blocked batch); wait for it to really finish, then a retry
+        # drains and closes cleanly.
+        self._wait_until_not_pending(idx, timeout=15)
+        assert idx.close() is True
+        assert DbLock(idx._db_dir).acquire().release() is None
 
 
 class TestPurposeResumeHole:

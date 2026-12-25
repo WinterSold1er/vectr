@@ -63,6 +63,33 @@ def related_active_notes(
     limit: int,
     min_similarity: float,
 ) -> list[RelatedNote]:
+    """Gate the whole lookup on the store's shared operation gate.
+
+    Holding ``store._chroma_operation()`` for the *entire* lookup — not
+    just around individual ``col.get``/``count``/``query`` calls — is what
+    makes ``CodeIndexer.close()`` wait for an in-flight related lookup
+    instead of closing the shared client under it and letting the broad
+    ``except`` below degrade the result to ``[]`` silently. The gate is
+    entered *outside* the fail-safe ``try`` in the impl, so a
+    closing-owner ``RuntimeError`` from ``gate.begin()`` propagates to
+    the caller instead of being swallowed as "no related notes".
+    """
+    if store._notes_col is None or store._embed_fn is None or limit <= 0:
+        return []
+    with store._chroma_operation():
+        return _related_active_notes_impl(
+            store, workspace, note_id, limit=limit, min_similarity=min_similarity
+        )
+
+
+def _related_active_notes_impl(
+    store: "WorkingContextStore",
+    workspace: str,
+    note_id: int,
+    *,
+    limit: int,
+    min_similarity: float,
+) -> list[RelatedNote]:
     """The `limit` nearest EXISTING, currently-ACTIVE notes to `note_id`'s
     already-stored vector, above `min_similarity`, most-similar first.
 
@@ -208,6 +235,29 @@ def related_active_notes(
 
 
 def revoked_related_notes(
+    store: "WorkingContextStore",
+    workspace: str,
+    note_id: int,
+    *,
+    limit: int,
+    min_similarity: float,
+) -> list[RevokedRelatedNote]:
+    """Gate the whole lookup on the store's shared operation gate.
+
+    Same contract as :func:`related_active_notes`: the gate is held for
+    the entire lookup so ``close()`` drains it, and a closing-owner
+    ``RuntimeError`` from ``gate.begin()`` propagates instead of being
+    swallowed by the impl's fail-safe ``except``.
+    """
+    if store._notes_col is None or store._embed_fn is None or limit <= 0:
+        return []
+    with store._chroma_operation():
+        return _revoked_related_notes_impl(
+            store, workspace, note_id, limit=limit, min_similarity=min_similarity
+        )
+
+
+def _revoked_related_notes_impl(
     store: "WorkingContextStore",
     workspace: str,
     note_id: int,

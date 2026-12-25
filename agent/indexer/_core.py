@@ -3,11 +3,102 @@ from __future__ import annotations
 
 import hashlib
 import json
+import queue
 import logging
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+
+
+class _DaemonThreadPoolExecutor:
+    """Single-purpose FIFO executor whose workers are daemon threads.
+
+    Deliberately NOT a ``ThreadPoolExecutor`` subclass: CPython's
+    ``concurrent.futures.thread._python_exit`` (registered via
+    ``threading._register_atexit``) joins *every* thread recorded in
+    ``_threads_queues``, regardless of the thread's ``daemon`` flag, so a
+    purpose worker stuck in an embed call would hang interpreter exit
+    forever after a timed-out ``close()`` even with ``daemon=True``.
+    This executor owns a private ``queue.Queue`` and never registers its
+    workers in ``_threads_queues``; daemon workers let the process exit
+    when the interpreter tears down, while the normal path still drains
+    via ``shutdown(wait=True)`` in ``close()``.
+
+    Interface surface used by ``CodeIndexer``: ``submit()`` returning a
+    ``concurrent.futures.Future``, ``shutdown(wait, cancel_futures)`` and
+    the ``_shutdown`` flag. Workers are spawned lazily on first submit,
+    up to ``max_workers``.
+    """
+
+    def __init__(self, max_workers: int = 1, thread_name_prefix: str | None = None) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be at least 1")
+        self._max_workers = max_workers
+        self._thread_name_prefix = thread_name_prefix
+        self._work_queue: queue.Queue = queue.Queue()
+        self._shutdown = False
+        self._shutdown_lock = threading.Lock()
+        self._threads: set[threading.Thread] = set()
+        self._spawned = 0
+
+    def _worker(self) -> None:
+        while True:
+            item = self._work_queue.get()
+            if item is None:  # shutdown sentinel
+                return
+            future, fn = item
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                future.set_result(fn())
+            except BaseException as exc:  # noqa: BLE001 — captured into the Future
+                future.set_exception(exc)
+
+    def submit(self, fn, *args, **kwargs) -> Future:
+        with self._shutdown_lock:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
+            future: Future = Future()
+            self._work_queue.put((future, lambda: fn(*args, **kwargs)))
+            if len(self._threads) < self._max_workers:
+                thread_name = "%s_%d" % (self._thread_name_prefix or self, self._spawned)
+                self._spawned += 1
+                t = threading.Thread(
+                    name=thread_name, target=self._worker, daemon=True,
+                )
+                self._threads.add(t)
+                t.start()
+            return future
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        with self._shutdown_lock:
+            if self._shutdown:
+                threads: set[threading.Thread] = set()
+            else:
+                self._shutdown = True
+                if cancel_futures:
+                    while True:
+                        try:
+                            item = self._work_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if item is not None:
+                            item[0].cancel()
+                threads = set(self._threads)
+                for _ in threads:
+                    self._work_queue.put(None)
+        if wait:
+            for t in threads:
+                t.join()
+
+    def __enter__(self) -> "_DaemonThreadPoolExecutor":
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        self.shutdown(wait=True)
+        return False
+
 from pathlib import Path
 
 import chromadb
@@ -15,6 +106,9 @@ import numpy as np
 
 from agent.chroma_dispatch import timed_chroma_call as _timed_chroma_call
 from agent.chunk_quality import build_purpose_text, is_symbol_bearing_chunk
+from agent.chroma_hnsw import ensure_hnsw_single_threaded
+from agent.chroma_write_lock import ChromaWriteLock
+from agent.operation_gate import OperationGate
 from agent.db_lock import DbLock
 from agent.config import DUAL_VECTOR_ENABLED as _DUAL_VECTOR_ENABLED
 from agent.config import EMBEDDING_DEFAULT_MODEL as _EMBEDDING_DEFAULT_MODEL
@@ -48,8 +142,19 @@ from agent.indexer._constants import (
 from agent.indexer._chunking import chunk_file
 from agent.indexer._priority import lowered_priority, pace
 from agent.indexer._types import CodeChunk
+from contextlib import contextmanager
 
 logger = logging.getLogger(__name__)
+
+# Bound on how long close() waits for in-flight operations (watcher batch /
+# bulk index / purpose passes / concurrent queries) to drain before closing
+# the client and releasing the flock. Unbounded waiting risks hanging
+# shutdown forever on a stuck embed call; zero waiting re-opens the
+# double-write window close() exists to prevent. On timeout close() raises
+# TimeoutError and deliberately leaves the client and flock held (the kernel
+# drops the flock on process exit) so a successor can never co-write a
+# still-busy DB.
+CLOSE_DRAIN_TIMEOUT_S = 30.0
 
 
 def _foreground_fast_enabled() -> bool:
@@ -87,19 +192,41 @@ def _upsert_in_batches(
     embeddings: list[list[float]],
     batch_size: int,
     op_label: str = "upsert",
+    write_lock=None,
 ) -> None:
     """Upsert one embed-batch's rows into `collection` in `batch_size` slices
     (SQLite's 999-variable limit: 6 metadata fields x 100 rows = 600 <= 999).
     Bounded to a single embed-batch's worth of rows by every caller, so this
-    never itself becomes an O(corpus) structure."""
+    never itself becomes an O(corpus) structure.
+
+    When `write_lock` is given, each individual `collection.upsert` call runs
+    under it — and ONLY that call: embedding, purpose-text building, pacing
+    and file checkpoints all happen outside this helper (or before the lock
+    is taken here), so a long embed/pace never blocks another writer's
+    (short) Chroma write, or a reader. Slices of one embed-batch are
+    independent ids, so another writer may interleave between slices; every
+    slice is still mutually exclusive with every other Chroma write, which
+    is the HNSW safety property. Without `write_lock` the helper is a plain
+    upsert loop (single-threaded callers only).
+    """
     for j in range(0, len(ids), batch_size):
-        with _timed_chroma_call(op_label):
-            collection.upsert(
-                ids=ids[j: j + batch_size],
-                documents=documents[j: j + batch_size],
-                metadatas=metadatas[j: j + batch_size],
-                embeddings=embeddings[j: j + batch_size],
-            )
+        if write_lock is not None:
+            with write_lock:
+                with _timed_chroma_call(op_label):
+                    collection.upsert(
+                        ids=ids[j: j + batch_size],
+                        documents=documents[j: j + batch_size],
+                        metadatas=metadatas[j: j + batch_size],
+                        embeddings=embeddings[j: j + batch_size],
+                    )
+        else:
+            with _timed_chroma_call(op_label):
+                collection.upsert(
+                    ids=ids[j: j + batch_size],
+                    documents=documents[j: j + batch_size],
+                    metadatas=metadatas[j: j + batch_size],
+                    embeddings=embeddings[j: j + batch_size],
+                )
 
 
 def _parse_chunk_id(chunk_id: str) -> tuple[str, int, int] | None:
@@ -165,15 +292,57 @@ class CodeIndexer:
         db_dir = Path(db_path) if db_path else _vectr_cache_root() / "db" / self._workspace_hash()
         db_dir.mkdir(parents=True, exist_ok=True)
         self._db_dir = db_dir
-        # In-process write serialisation: every Chroma write (index_workspace /
-        # index_file / delete_file and the internal upsert/delete/recreate
-        # helpers, including the deferred purpose executor) runs under this
-        # one re-entrant lock, so watcher threads, bulk indexing and purpose
-        # passes can never interleave updatePoint/persistDirty calls against
-        # the same collections. Re-entrant because the public entries nest the
-        # helpers (index_file -> _delete_chunks_for_file + _upsert_purpose_vectors,
+        # In-process write serialisation: every actual Chroma write call
+        # (collection.upsert / delete / modify / get_or_create_collection /
+        # delete_collection — index_workspace / index_file / delete_file and
+        # the internal upsert/delete/recreate helpers, including the deferred
+        # purpose executor) runs under this one re-entrant lock, so watcher
+        # threads, bulk indexing, purpose passes and working-memory note
+        # writes can never interleave updatePoint/persistDirty calls against
+        # the same collections. The lock is taken ONLY around the Chroma
+        # call itself — never around embedding, pacing, file walking or
+        # checkpointing — so a minutes-long bulk index cannot head-of-line
+        # block a note upsert behind a single-worker dispatch, and readers
+        # (query/get/count) never take it at all. Re-entrant because the
+        # public entries nest the helpers (index_file ->
+        # _delete_chunks_for_file + _upsert_purpose_vectors,
         # index_workspace -> _prune_orphaned_chunks -> delete_file).
-        self._write_lock = threading.RLock()
+        # Shared with WorkingContextStore (service passes this same lock to
+        # attach_embedder) so note writes and chunk writes never interleave
+        # on the one PersistentClient. ChromaWriteLock adds the closing/drain
+        # semantics close() needs on top of plain RLock re-entrancy.
+        self._write_lock = ChromaWriteLock()
+        self._closed = False
+        self._close_state_lock = threading.Lock()
+        # Operation gate for close(): every public entry point that touches
+        # Chroma (writes AND reads) registers here via `_operation()`. When
+        # close() begins it flips `_ops_closing` (new operations are rejected
+        # with RuntimeError instead of starting against a client that is
+        # about to close) and waits for `_ops_active` to drain before
+        # closing the client — so a concurrent query can neither start
+        # mid-teardown nor be cut off by client.close(). The gate is a
+        # counter, not a lock held across the operation: reads never block
+        # writes and vice versa.
+        self._operation_gate = OperationGate()
+        # Backward-compat aliases: close() / _schedule_* check these.
+        # Kept as properties would be cleaner, but the gate object is the
+        # single source of truth; _begin/_end/_wait_* delegate to it.
+        # Index/file/purpose operation serialisation: held for the WHOLE
+        # index_workspace / index_file / delete_file / _upsert_purpose_vectors
+        # operation (chunking, delete, embed, upsert, purpose pass). The
+        # fine-grained _write_lock alone only serialises individual Chroma
+        # calls, so a slow first index_file could delete old chunks, block
+        # in embed, and then upsert stale chunks over a newer index_file's
+        # fresh ones (or resurrect a file delete_file already removed).
+        # One index op at a time makes each file's delete->embed->upsert
+        # atomic w.r.t. other index ops. remember()/reads never take this
+        # lock (only the short _write_lock / operation gate), so a long
+        # embed still does not head-of-line block a note write. Lock order:
+        # _operation_gate (counter, no blocking) -> _index_op_lock ->
+        # _write_lock. Never acquire _index_op_lock while holding
+        # _write_lock, and never _write_lock before _index_op_lock in the
+        # index paths.
+        self._index_op_lock = threading.RLock()
         # Cross-process single-owner guard: acquire BEFORE opening Chroma.
         # A second process (or indexer) on the same db_dir fails here with
         # DbLockHeldError instead of co-writing the same PersistentClient DB.
@@ -227,7 +396,7 @@ class CodeIndexer:
         # without waiting for it. `_purpose_pending_lock` guards the count
         # `purpose_vectors_pending` reads, incremented when a pass is
         # submitted and decremented when it finishes (success or failure).
-        self._purpose_executor = ThreadPoolExecutor(
+        self._purpose_executor = _DaemonThreadPoolExecutor(
             max_workers=1, thread_name_prefix="vectr-purpose",
         )
         self._purpose_pending_lock = threading.Lock()
@@ -287,6 +456,33 @@ class CodeIndexer:
         # live request.
         self._ensure_stats_seeded()
 
+    # -- operation gate (close() drain barrier) --------------------------
+    def _begin_operation(self) -> None:
+        """Register a Chroma-touching operation; rejects NEW operations
+        once close() has begun. A thread already inside an admitted
+        operation may still nest further operations (depth-tracked):
+        closing must drain the operation it admitted, not abort it
+        mid-flight from its own helper."""
+        self._operation_gate.begin()
+
+    def _end_operation(self) -> None:
+        # Depth-aware: only removes the owner when the outermost nested
+        # operation for this thread ends.
+        self._operation_gate.end()
+
+    @contextmanager
+    def _operation(self):
+        """Guard one public Chroma-touching entry point. Nested entry points
+        count twice and uncount twice; no lock is held across the body."""
+        self._begin_operation()
+        try:
+            yield
+        finally:
+            self._end_operation()
+
+    def _wait_operations_drained(self, timeout: float) -> bool:
+        return self._operation_gate.wait_drained(timeout)
+
     def _workspace_hash(self) -> str:
         return hashlib.md5(str(self.workspace_root).encode()).hexdigest()[:12]
 
@@ -294,10 +490,18 @@ class CodeIndexer:
         # hnsw:num_threads=1: chromadb 1.5.9's Rust HNSW updatePoint /
         # persistDirty is not safe under concurrent writers; single-threaded
         # HNSW removes the intra-collection race even for the remaining
-        # readers/writers. Only applies when the collection is first
-        # created — get_or_create_collection ignores metadata for an
-        # existing collection (it keeps the stored parameters until the
-        # collection is dropped via _recreate_collections).
+        # readers/writers. Creation metadata applies only on first creation —
+        # get_or_create_collection ignores it for an existing collection, so
+        # each collection is then migrated in place via
+        # ensure_hnsw_single_threaded (no data loss, unlike a recreate).
+        # The whole creation+ migration runs under _write_lock: get_or_create
+        # and modify are Chroma writes and must not interleave with another
+        # writer's upsert/delete. (At construction the lock is uncontended;
+        # _recreate_collections already holds it — re-entrant.)
+        with self._write_lock:
+            return self._create_collections_impl()
+
+    def _create_collections_impl(self) -> None:
         self._collection = self._client.get_or_create_collection(
             name="code_chunks",
             metadata={
@@ -308,6 +512,15 @@ class CodeIndexer:
                 "hnsw:M": 32,                  # default 16 — more neighbours per node
             },
         )
+        # get_or_create_collection ignores metadata for an existing
+        # collection: migrate a pre-d9aaa27 collection's stored
+        # num_threads (default cpu_count) to 1 without dropping its data.
+        with self._write_lock:
+            if not ensure_hnsw_single_threaded(self._collection, collection_name="code_chunks"):
+                logger.error(
+                    "code_chunks collection could not be migrated to hnsw:num_threads=1; "
+                    "Chroma writes remain serialised by _write_lock but HNSW stays multi-threaded"
+                )
         # ARCH-4: second collection holding the body-stripped "purpose" vector
         # (qualified signature + docstring) for symbol-bearing chunks only —
         # keyed by the SAME chunk_id as `self._collection`. get_or_create_collection
@@ -325,10 +538,23 @@ class CodeIndexer:
                 "hnsw:M": 32,
             },
         )
+        with self._write_lock:
+            if not ensure_hnsw_single_threaded(
+                self._purpose_collection, collection_name="code_chunks_purpose"
+            ):
+                logger.error(
+                    "code_chunks_purpose collection could not be migrated to hnsw:num_threads=1; "
+                    "Chroma writes remain serialised by _write_lock but HNSW stays multi-threaded"
+                )
 
     def _recreate_collections(self) -> None:
-        with self._write_lock:
-            self._recreate_collections_impl()
+        # Drop + recreate is one atomic Chroma write sequence: hold the
+        # write lock across both delete_collection calls and the recreate
+        # (no embed/pacing between them), so no other writer can upsert
+        # into a collection that is about to be dropped.
+        with self._operation():
+            with self._write_lock:
+                self._recreate_collections_impl()
 
     def _recreate_collections_impl(self) -> None:
         """Drop and recreate both vector collections.
@@ -372,12 +598,17 @@ class CodeIndexer:
     ) -> tuple[int, int]:
         """Walk workspace, index all supported files. Returns (files_indexed, chunks_total).
 
-        Serialised under ``self._write_lock`` (see __init__) so a bulk
-        index can never interleave Chroma writes with watcher
-        ``index_file``/``delete_file`` or a deferred purpose pass.
+        Registered with the operation gate (see __init__) so close() can
+        drain it before closing the client, but NOT held under
+        ``self._write_lock`` for its duration: the write lock is taken only
+        around each individual Chroma write call (per-upsert slices in
+        Phase 3, get+delete pairs in ``_delete_chunks_for_file``, and the
+        drop+recreate sequence), so file walking, chunking, embedding and
+        pacing never block a note upsert or a watcher write.
         """
-        with self._write_lock:
-            return self._index_workspace_impl(gitignore_patterns, force)
+        with self._operation():
+            with self._index_op_lock:
+                return self._index_workspace_impl(gitignore_patterns, force)
 
     def _index_workspace_impl(
         self, gitignore_patterns: list[str] | None = None, force: bool = False,
@@ -697,6 +928,7 @@ class CodeIndexer:
                 _upsert_in_batches(
                     self._collection, batch_ids, batch_docs, batch_metas,
                     batch_embeddings, _UPSERT_BATCH_SIZE, op_label="upsert (body)",
+                    write_lock=self._write_lock,
                 )
                 self._apply_chunk_delta(batch_metas, sign=1)
                 # Refresh after every batch, not just once the whole call
@@ -779,13 +1011,16 @@ class CodeIndexer:
     def index_file(self, file_path: str) -> int:
         """Chunk and embed a single file. Returns number of chunks indexed.
 
-        Serialised under ``self._write_lock`` — this is the entry point the
-        file watcher calls directly, so the lock is what stops it bypassing
-        the bulk-index path (``VectrService._index_lock`` only guards
-        ``service.index``/``_do_index``, never the watcher).
+        Registered with the operation gate (see __init__) so close() can
+        drain it; the ``_write_lock`` itself is taken only around the
+        individual Chroma calls inside (delete get+delete pair, per-upsert
+        slices, purpose upserts), never around chunking or embedding, so
+        this entry point — called directly by the file watcher — cannot
+        head-of-line block other writers behind a slow embed.
         """
-        with self._write_lock:
-            return self._index_file_impl(file_path)
+        with self._operation():
+            with self._index_op_lock:
+                return self._index_file_impl(file_path)
 
     def _index_file_impl(self, file_path: str) -> int:
         chunks = chunk_file(file_path)
@@ -828,6 +1063,7 @@ class CodeIndexer:
             _upsert_in_batches(
                 self._collection, batch_ids, batch_docs, batch_metas,
                 batch_embeddings, _FILE_BATCH_SIZE, op_label="upsert (body)",
+                write_lock=self._write_lock,
             )
             self._apply_chunk_delta(batch_metas, sign=1)
 
@@ -842,10 +1078,12 @@ class CodeIndexer:
 
         Returns the number of body-collection chunks removed — used by the
         watcher's batch worker for its per-batch churn diagnostic
-        (UPG-WATCH-REVERT-CHURN). Serialised under ``self._write_lock``
-        (see ``index_file``)."""
-        with self._write_lock:
-            return self._delete_file_impl(file_path)
+        (UPG-WATCH-REVERT-CHURN). Operation-gated like ``index_file``; the
+        write lock is taken inside ``_delete_chunks_for_file`` only around
+        the get+delete Chroma calls."""
+        with self._operation():
+            with self._index_op_lock:
+                return self._delete_file_impl(file_path)
 
     def _delete_file_impl(self, file_path: str) -> int:
         removed = self._delete_chunks_for_file(file_path)
@@ -898,10 +1136,140 @@ class CodeIndexer:
         file_mtimes: dict[str, float] | None = None,
     ) -> None:
         # The deferred purpose executor calls this directly (not via
-        # index_workspace/index_file), so it must take the write lock
-        # itself; nested calls from those entries re-enter harmlessly.
-        with self._write_lock:
-            self._upsert_purpose_vectors_impl(chunks, governed, file_mtimes)
+        # index_workspace/index_file), so it registers with the operation
+        # gate itself; nested calls from those entries count twice and
+        # uncount twice harmlessly. The write lock is taken inside the
+        # impl only around each individual upsert call — never around
+        # embed/pacing/checkpointing.
+        with self._operation():
+            with self._index_op_lock:
+                self._upsert_purpose_vectors_impl(chunks, governed, file_mtimes)
+
+    def _delete_purpose_ghosts(
+        self, stale: list[tuple[CodeChunk, tuple[object, dict] | None]]
+    ) -> None:
+        """Delete purpose rows that still belong to a stale snapshot.
+
+        `stale` pairs each stale chunk with its *current* body row (or
+        ``None`` when the body row is gone). A purpose row is only a
+        ghost when no current chunk owns it: when the body row is gone,
+        or when the stored purpose document is exactly the stale
+        snapshot's purpose text and differs from the current row's.
+        A purpose row already refreshed by a newer `index_file` (same
+        `chunk_id`, new content) must survive — deleting by id alone
+        would erase the fresh row and leave the chunk purpose-less.
+        Best-effort: a failed delete leaves the ghost for the next
+        pass/prune to retry, never breaking the enclosing index op.
+        """
+        doomed: list[str] = []
+        for i in range(0, len(stale), _UPSERT_BATCH_SIZE):
+            batch = stale[i:i + _UPSERT_BATCH_SIZE]
+            batch_ids = [c.chunk_id for c, _ in batch]
+            with _timed_chroma_call("get"):
+                page = self._purpose_collection.get(
+                    ids=batch_ids, include=["documents", "metadatas"]
+                )
+            purpose_by_id: dict[str, object] = {}
+            for cid, doc in zip(page["ids"], page.get("documents") or []):
+                purpose_by_id[cid] = doc
+            for c, current in batch:
+                stored = purpose_by_id.get(c.chunk_id)
+                if stored is None:
+                    continue
+                if current is None:
+                    doomed.append(c.chunk_id)
+                    continue
+                stale_purpose = build_purpose_text(
+                    c.content, c.symbol_name, c.node_type, c.language
+                )
+                if stale_purpose is None or stored != stale_purpose:
+                    continue
+                cur_doc, cur_meta = current
+                current_chunk = CodeChunk(
+                    chunk_id=c.chunk_id,
+                    content=str(cur_doc),
+                    file_path=cur_meta.get("file_path", ""),
+                    language=cur_meta.get("language", ""),
+                    node_type=cur_meta.get("node_type", ""),
+                    start_line=cur_meta.get("start_line", 0),
+                    end_line=cur_meta.get("end_line", 0),
+                    symbol_name=cur_meta.get("symbol_name", ""),
+                )
+                current_purpose = build_purpose_text(
+                    current_chunk.content, current_chunk.symbol_name,
+                    current_chunk.node_type, current_chunk.language,
+                )
+                if current_purpose != stale_purpose:
+                    doomed.append(c.chunk_id)
+        for i in range(0, len(doomed), _UPSERT_BATCH_SIZE):
+            batch = doomed[i:i + _UPSERT_BATCH_SIZE]
+            try:
+                with self._write_lock:
+                    with _timed_chroma_call("delete"):
+                        self._purpose_collection.delete(ids=batch)
+            except Exception:
+                logger.debug(
+                    "purpose ghost cleanup failed for %d id(s)", len(batch), exc_info=True
+                )
+
+    def _reconcile_purpose_snapshot(
+        self, chunks: list[CodeChunk]
+    ) -> list[CodeChunk]:
+        """Drop snapshot chunks whose current body row no longer matches.
+
+        A deferred purpose pass captures `chunks` while `index_workspace`
+        still holds `_index_op_lock`, but runs only after that lock is
+        released. An `index_file`/`delete_file` in between may have
+        re-indexed or removed the same file, so writing the captured
+        snapshot would overwrite the fresher purpose row (or resurrect a
+        deleted chunk's purpose row). This runs while the caller holds
+        `_index_op_lock`, so no other index op can interleave between the
+        freshness check and the purpose writes that follow it.
+
+        A chunk is fresh only when the body collection still holds its
+        `chunk_id` with byte-identical `document` content and matching
+        metadata. Stale ids lose any purpose-collection ghost row.
+        """
+        fresh: list[CodeChunk] = []
+        stale: list[tuple[CodeChunk, tuple[object, dict] | None]] = []
+        for i in range(0, len(chunks), _UPSERT_BATCH_SIZE):
+            batch = chunks[i:i + _UPSERT_BATCH_SIZE]
+            batch_ids = [c.chunk_id for c in batch]
+            # Read-only, like every other collection read: no _write_lock.
+            # Atomicity vs body writers comes from _index_op_lock (held by
+            # the caller), which serialises all index ops.
+            with _timed_chroma_call("get"):
+                page = self._collection.get(
+                    ids=batch_ids, include=["documents", "metadatas"]
+                )
+            by_id: dict[str, tuple[object, dict]] = {}
+            for cid, doc, meta in zip(
+                page["ids"],
+                page.get("documents") or [],
+                page.get("metadatas") or [],
+            ):
+                by_id[cid] = (doc, meta or {})
+            for c in batch:
+                row = by_id.get(c.chunk_id)
+                if row is None:
+                    stale.append((c, None))
+                    continue
+                doc, meta = row
+                if (
+                    doc != c.content
+                    or meta.get("file_path") != c.file_path
+                    or meta.get("language") != c.language
+                    or meta.get("node_type") != c.node_type
+                    or meta.get("start_line") != c.start_line
+                    or meta.get("end_line") != c.end_line
+                    or meta.get("symbol_name") != c.symbol_name
+                ):
+                    stale.append((c, row))
+                    continue
+                fresh.append(c)
+        if stale:
+            self._delete_purpose_ghosts(stale)
+        return fresh
 
     def _upsert_purpose_vectors_impl(
         self,
@@ -977,6 +1345,22 @@ class CodeIndexer:
             return
         if not _DUAL_VECTOR_ENABLED:
             return
+        # Deferred-pass freshness: the snapshot may predate an
+        # index_file/delete_file that ran after index_workspace released
+        # _index_op_lock. Only chunks whose body row still matches exactly
+        # may write purpose rows; stale ids' purpose ghosts are deleted
+        # inside the reconcile. Files left with no fresh chunk must not be
+        # checkpointed as purpose-complete — their current version (if any)
+        # is owned by the newer index op, which checkpoints itself.
+        chunks = self._reconcile_purpose_snapshot(chunks)
+        if file_mtimes:
+            fresh_paths = {c.file_path for c in chunks}
+            file_mtimes = {
+                fpath: mtime for fpath, mtime in file_mtimes.items()
+                if fpath in fresh_paths
+            }
+        if not chunks:
+            return
         total = sum(1 for c in chunks if is_symbol_bearing_chunk(c.symbol_name, c.node_type))
         if total == 0:
             # Zero symbol-bearing chunks in this call is still a fully
@@ -1027,6 +1411,7 @@ class CodeIndexer:
                     _upsert_in_batches(
                         self._purpose_collection, batch_ids, batch_docs, batch_metas,
                         batch_embeddings, _UPSERT_BATCH_SIZE, op_label="upsert (purpose)",
+                        write_lock=self._write_lock,
                     )
                     done += len(batch_ids)
 
@@ -1092,6 +1477,14 @@ class CodeIndexer:
         UPG-PURPOSE-RESUME-HOLE's investigation, where a deferred pass lost
         between a content checkpoint and its own end-of-run purpose pass
         left the gap permanent under the pre-fix code)."""
+        if getattr(self, "_operation_gate", None) is not None and self._operation_gate.closing or (
+            getattr(self, "_write_lock", None) is not None and self._write_lock.closing
+        ):
+            # Shutting down: drop the request. Files it would have covered
+            # were never checkpointed, so the next index_workspace() run
+            # re-detects them as a purpose gap.
+            logger.debug("Deferred purpose pass dropped: indexer is closing")
+            return
         # Coalescing (UPG-PURPOSE-QUEUE-BOUND): if a pass is already
         # pending or running, do NOT submit another closure — each one
         # captures the whole `all_chunks + gap_chunks` corpus, and the
@@ -1126,6 +1519,16 @@ class CodeIndexer:
         coalesced latest request was retained while this pass ran, submit
         it next — the hand-off happens under the pending lock, so
         `purpose_vectors_pending` never flickers to False between passes."""
+        if getattr(self, "_operation_gate", None) is not None and self._operation_gate.closing or (
+            getattr(self, "_write_lock", None) is not None and self._write_lock.closing
+        ):
+            # close() is draining: never queue work behind a shutting-down
+            # executor. Roll back the caller's increment so the drain can
+            # observe pending == 0.
+            with self._purpose_pending_lock:
+                self._purpose_pending_count -= 1
+            logger.debug("Deferred purpose pass dropped on submit: indexer is closing")
+            return
 
         def _run() -> None:
             try:
@@ -1324,6 +1727,10 @@ class CodeIndexer:
         """
         if not file_paths:
             return []
+        with self._operation():
+            return self._fetch_body_chunks_for_files_impl(file_paths)
+
+    def _fetch_body_chunks_for_files_impl(self, file_paths: set[str]) -> list[CodeChunk]:
         chunks: list[CodeChunk] = []
         paths = list(file_paths)
         for i in range(0, len(paths), _UPSERT_BATCH_SIZE):
@@ -1400,6 +1807,10 @@ class CodeIndexer:
         collections rather than a second hand-maintained copy."""
         if collection is None:
             collection = self._collection
+        with self._operation():
+            return self._collection_file_paths_impl(collection)
+
+    def _collection_file_paths_impl(self, collection) -> set[str]:
         _PAGE = 1000
         paths: set[str] = set()
         offset = 0
@@ -1440,7 +1851,16 @@ class CodeIndexer:
             indexed_paths = self._collection_file_paths()
         except Exception:
             return 0
-        orphaned = indexed_paths - should_index_paths
+        # Purpose-only ghosts (e.g. left by a pre-fix deferred pass that
+        # resurrected a deleted chunk) have no body row, so a body-only
+        # scan never sees them. Union the purpose collection's file set so
+        # delete_file() below clears both collections for those too.
+        try:
+            purpose_paths = self._collection_file_paths(self._purpose_collection)
+        except Exception:
+            logger.debug("purpose orphan scan failed; pruning body orphans only", exc_info=True)
+            purpose_paths = set()
+        orphaned = (indexed_paths | purpose_paths) - should_index_paths
         for path in orphaned:
             self.delete_file(path)
             mtime_cache.pop(path, None)
@@ -1483,6 +1903,13 @@ class CodeIndexer:
         """
         if self._stats_seeded:
             return
+        # Operation-gated: this scans Chroma, so close() must drain it
+        # instead of closing the client mid-scan. (Nested calls from an
+        # already-registered operation just count twice.)
+        with self._operation():
+            self._ensure_stats_seeded_impl()
+
+    def _ensure_stats_seeded_impl(self) -> None:
         with self._stats_lock:
             if self._stats_seeded:  # re-check inside the lock
                 return
@@ -1768,7 +2195,7 @@ class CodeIndexer:
         """The underlying ChromaDB client — shared with the working memory collection."""
         return self._client
 
-    def close(self) -> None:
+    def close(self) -> bool:
         """Release the underlying ChromaDB client's resources (its System —
         connections, and the native worker-thread pool ChromaDB's Rust
         bindings start per client). `chromadb`'s own `.close()` is already
@@ -1785,24 +2212,143 @@ class CodeIndexer:
         `CodeIndexer` instances over its lifetime. `VectrService.shutdown()`
         calls this; `__del__` below is a safety net for callers (tests,
         scripts) that construct a `CodeIndexer` directly and let it fall out
-        of scope without an explicit shutdown path."""
-        # UPG-PURPOSE-PASS-DEFERRAL: drop any queued-but-not-started deferred
-        # purpose pass and don't wait for one already running — shutdown
-        # must never block on background embedding work. A dropped pass
-        # loses nothing durable: the files it would have covered never had
-        # their mtimes checkpointed (see index_workspace), so the next
-        # index_workspace() call picks them back up.
+        of scope without an explicit shutdown path.
+
+        Returns True when the client was actually closed and the cross-
+        process DB flock released. Returns False when teardown was
+        DEFERRED — called from a thread that itself holds the write lock
+        or is inside a registered operation — in which case the client
+        and flock are deliberately left held for the outer shutdown
+        path; callers must NOT treat False (or a raised TimeoutError) as
+        "closed" and must not release the service-level flock on their
+        behalf. A second close() from another thread completes teardown.
+        """
+        # Shutdown ordering (d9aaa27 follow-up, reviewer-6 P0):
+        #   1. Flip the operation gate (`_ops_closing`) — reject NEW
+        #      operations so the set of in-flight work can only shrink.
+        #      Reads take the gate too, so a concurrent query can neither
+        #      start mid-teardown nor be cut off by client.close(). The
+        #      write lock's own begin_close() is deliberately NOT called
+        #      yet: in-flight operations are between write-lock
+        #      acquisitions (embed/pace phases), and flipping it early
+        #      would reject their next upsert with
+        #      ChromaWriteLockClosedError and lose the write mid-drain.
+        #   2. Drain purpose passes, then the operation gate — an in-flight
+        #      index (possibly blocked in embed()) and any in-flight query
+        #      must finish against the still-open client before we close
+        #      it. Purpose passes queued behind the running one are allowed
+        #      to run to completion: they were already submitted, and
+        #      dropping them mid-drain would leave
+        #      `_purpose_pending_count` unaccounted for.
+        #   3. Only now begin_close() the write lock (rejecting new note
+        #      upserts from the shared store) and take it (drain side) as
+        #      a final barrier, then only while holding it close the
+        #      client and release the cross-process DB flock last.
+        # A dropped pass loses nothing durable: the files it would have
+        # covered never had their mtimes checkpointed (see index_workspace),
+        # so the next index_workspace() call picks them back up.
+        #
+        # If called from a write thread or from inside a registered
+        # operation itself, waiting would self-deadlock (the write lock
+        # is re-entrant, and the gate count includes the caller). Defer
+        # instead: leave client and flock held; return False so the
+        # caller knows teardown did NOT happen.
+        write_lock = getattr(self, "_write_lock", None)
+        if write_lock is not None and write_lock.is_owned_by_current_thread():
+            logger.warning(
+                "CodeIndexer.close() called from a write thread; deferring "
+                "client/flock release to the outer shutdown path"
+            )
+            return False
+        gate = getattr(self, "_operation_gate", None)
+        if gate is not None and gate.is_active_for_current_thread():
+            logger.warning(
+                "CodeIndexer.close() called from inside an operation; "
+                "deferring client/flock release to the outer shutdown path"
+            )
+            return False
+        with getattr(self, "_close_state_lock", threading.Lock()):
+            if getattr(self, "_closed", False):
+                return True
+        if gate is not None:
+            gate.begin_close()
+        if not self._wait_purpose_drained(CLOSE_DRAIN_TIMEOUT_S):
+            # Timed out on a stuck purpose pass: raise without shutting
+            # the executor down, so a retry after the pass unblocks can
+            # still drain and close cleanly (the daemon workers let the
+            # interpreter exit even if the pass never unblocks).
+            raise TimeoutError(
+                f"CodeIndexer.close(): purpose-vector pass(es) did not drain "
+                f"within {CLOSE_DRAIN_TIMEOUT_S}s; leaving the Chroma client "
+                f"and DB flock held so a successor cannot co-write"
+            )
+        self._shutdown_purpose_executor(wait=True)
+        if gate is not None and not self._wait_operations_drained(
+            CLOSE_DRAIN_TIMEOUT_S
+        ):
+            raise TimeoutError(
+                f"CodeIndexer.close(): in-flight operation(s) did not drain "
+                f"within {CLOSE_DRAIN_TIMEOUT_S}s; leaving the Chroma client "
+                f"and DB flock held so a successor cannot co-write"
+            )
+        # All registered operations are done. New note upserts can still
+        # arrive via the shared store's direct write-lock path, so flip
+        # the write lock's closing switch now (before taking it) and let
+        # acquire_for_close drain any upsert already in its call.
+        if write_lock is not None:
+            write_lock.begin_close()
+        if write_lock is not None and not write_lock.acquire_for_close(
+            timeout=CLOSE_DRAIN_TIMEOUT_S
+        ):
+            raise TimeoutError(
+                f"CodeIndexer.close(): in-flight Chroma write did not finish "
+                f"within {CLOSE_DRAIN_TIMEOUT_S}s; leaving the Chroma client "
+                f"and DB flock held so a successor cannot co-write"
+            )
+        try:
+            with getattr(self, "_close_state_lock", threading.Lock()):
+                if getattr(self, "_closed", False):
+                    return True
+            client = getattr(self, "_client", None)
+            if client is not None:
+                client.close()
+            # Release the cross-process DB lock last, only after Chroma is
+            # closed and no writer holds _write_lock, so a successor process
+            # cannot open the DB mid-teardown.
+            db_lock = getattr(self, "_db_lock", None)
+            if db_lock is not None:
+                db_lock.release()
+            self._closed = True
+            return True
+        finally:
+            if write_lock is not None:
+                write_lock.release()
+
+    def _shutdown_purpose_executor(self, wait: bool) -> None:
         executor = getattr(self, "_purpose_executor", None)
         if executor is not None:
-            executor.shutdown(wait=False, cancel_futures=True)
-        client = getattr(self, "_client", None)
-        if client is not None:
-            client.close()
-        # Release the cross-process DB lock last, only after Chroma is
-        # closed, so a successor process cannot open the DB mid-teardown.
-        db_lock = getattr(self, "_db_lock", None)
-        if db_lock is not None:
-            db_lock.release()
+            try:
+                executor.shutdown(wait=wait, cancel_futures=True)
+            except Exception:
+                logger.debug("purpose executor shutdown failed", exc_info=True)
+
+    def _wait_purpose_drained(self, timeout: float) -> bool:
+        """Wait until every submitted deferred purpose pass has finished.
+
+        Polls `_purpose_pending_count` (decremented in each pass's `finally`
+        and rolled back on submit failure); returns False on timeout.
+        """
+        pending_lock = getattr(self, "_purpose_pending_lock", None)
+        if pending_lock is None:
+            return True
+        deadline = time.monotonic() + timeout
+        while True:
+            with pending_lock:
+                if self._purpose_pending_count <= 0:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
     def __del__(self) -> None:
         # Best-effort only — must never raise, especially during interpreter
@@ -1818,6 +2364,10 @@ class CodeIndexer:
 
         Paginates in batches of 500 to avoid ChromaDB's SQLite variable limit (~999).
         """
+        with self._operation():
+            return self._get_all_documents_impl()
+
+    def _get_all_documents_impl(self) -> tuple[list[str], list[str], list[dict]]:
         _PAGE = 500
         all_ids: list[str] = []
         all_docs: list[str] = []
@@ -1848,23 +2398,24 @@ class CodeIndexer:
         language: str | None = None,
         languages: list[str] | None = None,
     ) -> dict:
-        # `languages` (a set/list) takes precedence over a single `language`:
-        # restricts the vector search to any of the given languages via an $in
-        # filter. Used by the doc-intent pool reservation (UPG-15.13) to fetch
-        # documentation-prose chunks that embed below the unfiltered fetch depth.
-        if languages:
-            where = {"language": {"$in": list(languages)}}
-        elif language:
-            where = {"language": language}
-        else:
-            where = None
-        with _timed_chroma_call("query"):
-            return self._collection.query(
-                query_embeddings=[query_embedding],
-                n_results=min(n_results, max(1, self.total_chunks)),
-                where=where,
-                include=["documents", "metadatas", "distances"],
-            )
+        with self._operation():
+            # `languages` (a set/list) takes precedence over a single `language`:
+            # restricts the vector search to any of the given languages via an $in
+            # filter. Used by the doc-intent pool reservation (UPG-15.13) to fetch
+            # documentation-prose chunks that embed below the unfiltered fetch depth.
+            if languages:
+                where = {"language": {"$in": list(languages)}}
+            elif language:
+                where = {"language": language}
+            else:
+                where = None
+            with _timed_chroma_call("query"):
+                return self._collection.query(
+                    query_embeddings=[query_embedding],
+                    n_results=min(n_results, max(1, self.total_chunks)),
+                    where=where,
+                    include=["documents", "metadatas", "distances"],
+                )
 
     def get_chunk_cosine_similarities(
         self, query_embedding: list[float], chunk_ids: list[str]
@@ -1880,6 +2431,12 @@ class CodeIndexer:
         """
         if not chunk_ids or not query_embedding:
             return {}
+        with self._operation():
+            return self._get_chunk_cosine_similarities_impl(query_embedding, chunk_ids)
+
+    def _get_chunk_cosine_similarities_impl(
+        self, query_embedding: list[float], chunk_ids: list[str]
+    ) -> dict[str, float]:
         try:
             with _timed_chroma_call("get"):
                 batch = self._collection.get(ids=chunk_ids, include=["embeddings"])
@@ -1938,23 +2495,24 @@ class CodeIndexer:
         # already runs off the request event loop (the dedicated executor,
         # or the watcher/indexing thread), so a live read here does not
         # reintroduce loop-blocking risk.
-        with _timed_chroma_call("count"):
-            count = self._purpose_collection.count()
-        if count == 0:
-            return {"ids": [[]], "distances": [[]], "documents": [[]], "metadatas": [[]]}
-        if languages:
-            where = {"language": {"$in": list(languages)}}
-        elif language:
-            where = {"language": language}
-        else:
-            where = None
-        with _timed_chroma_call("query"):
-            return self._purpose_collection.query(
-                query_embeddings=[query_embedding],
-                n_results=min(n_results, max(1, count)),
-                where=where,
-                include=["documents", "metadatas", "distances"],
-            )
+        with self._operation():
+            with _timed_chroma_call("count"):
+                count = self._purpose_collection.count()
+            if count == 0:
+                return {"ids": [[]], "distances": [[]], "documents": [[]], "metadatas": [[]]}
+            if languages:
+                where = {"language": {"$in": list(languages)}}
+            elif language:
+                where = {"language": language}
+            else:
+                where = None
+            with _timed_chroma_call("query"):
+                return self._purpose_collection.query(
+                    query_embeddings=[query_embedding],
+                    n_results=min(n_results, max(1, count)),
+                    where=where,
+                    include=["documents", "metadatas", "distances"],
+                )
 
     def fetch_chunks(self, ids: list[str]) -> list[dict]:
         """Deterministic re-fetch by chunk id (UPG-CTX-EVICT part a).
@@ -1998,6 +2556,10 @@ class CodeIndexer:
             )
         if not ids:
             return []
+        with self._operation():
+            return self._fetch_chunks_impl(ids)
+
+    def _fetch_chunks_impl(self, ids: list[str]) -> list[dict]:
         with _timed_chroma_call("get"):
             batch = self._collection.get(ids=ids, include=["documents", "metadatas"])
         found_ids = batch.get("ids") or []
@@ -2047,31 +2609,32 @@ class CodeIndexer:
         result: dict[tuple[str, int], tuple[int, int]] = {}
         if not locations:
             return result
-        by_file: dict[str, list[int]] = {}
-        for file_path, line in locations:
-            by_file.setdefault(file_path, []).append(line)
-        for file_path, lines in by_file.items():
-            try:
-                with _timed_chroma_call("get"):
-                    existing = self._collection.get(
-                        where={"file_path": file_path}, include=["metadatas"],
-                    )
-            except Exception:
-                continue
-            metas = existing.get("metadatas") or []
-            spans: list[tuple[int, int]] = []
-            for meta in metas:
+        with self._operation():
+            by_file: dict[str, list[int]] = {}
+            for file_path, line in locations:
+                by_file.setdefault(file_path, []).append(line)
+            for file_path, lines in by_file.items():
                 try:
-                    spans.append((int(meta["start_line"]), int(meta["end_line"])))
-                except (KeyError, TypeError, ValueError):
+                    with _timed_chroma_call("get"):
+                        existing = self._collection.get(
+                            where={"file_path": file_path}, include=["metadatas"],
+                        )
+                except Exception:
                     continue
-            for line in lines:
-                best: tuple[int, int] | None = None
-                for s, e in spans:
-                    if s <= line <= e and (best is None or (e - s) < (best[1] - best[0])):
-                        best = (s, e)
-                if best is not None:
-                    result[(file_path, line)] = best
+                metas = existing.get("metadatas") or []
+                spans: list[tuple[int, int]] = []
+                for meta in metas:
+                    try:
+                        spans.append((int(meta["start_line"]), int(meta["end_line"])))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                for line in lines:
+                    best: tuple[int, int] | None = None
+                    for s, e in spans:
+                        if s <= line <= e and (best is None or (e - s) < (best[1] - best[0])):
+                            best = (s, e)
+                    if best is not None:
+                        result[(file_path, line)] = best
         return result
 
     def _not_found_fetch_entry(self, requested_id: str) -> dict:
@@ -2118,6 +2681,10 @@ class CodeIndexer:
         """
         if not chunk_ids:
             return {}
+        with self._operation():
+            return self._get_chunk_documents_impl(chunk_ids)
+
+    def _get_chunk_documents_impl(self, chunk_ids: list[str]) -> dict[str, tuple[str, dict]]:
         try:
             with _timed_chroma_call("get"):
                 batch = self._collection.get(ids=chunk_ids, include=["documents", "metadatas"])

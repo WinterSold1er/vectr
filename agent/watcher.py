@@ -21,6 +21,15 @@ from agent.indexer import CodeIndexer, LANG_BY_EXT, EXCLUDED_DIRS
 
 logger = logging.getLogger(__name__)
 
+# Bound on stop()'s join of the in-flight batch worker. A batch is a Chroma
+# write; shutdown must not close the client while one is still running, but
+# an unbounded join would hang shutdown forever on a stuck embed call. The
+# caller (VectrService.shutdown -> CodeIndexer.close) re-checks via the
+# shared write lock before closing the client, so a batch that outlives
+# this timeout is still drained there; the join here just makes the common
+# case prompt and keeps stop() itself from returning mid-write.
+BATCH_JOIN_TIMEOUT_S = 30.0
+
 
 def _rss_from_proc_status(text: str) -> float | None:
     """Current RSS in MB from `/proc/self/status` text (`VmRSS: <kB> kB`).
@@ -334,6 +343,11 @@ class CodeWatcher(FileSystemEventHandler):
             self._schedule_change(dest, "move")
 
     def _handle_change(self, path: str, action: str = "modify") -> None:
+        if self._stop_requested:
+            # A debounce timer callback that was already running when
+            # stop() cancelled the pending timers must not index into a
+            # client shutdown is about to close.
+            return
         # Per-file path must honour the same RSS guard as the burst batch
         # path (_maybe_run_or_defer). Deferring retains the path + action in
         # the burst pending set and re-arms the quiet timer, which re-checks
@@ -440,6 +454,10 @@ class CodeWatcher(FileSystemEventHandler):
                 self._burst_mode = True
             self._reset_burst_quiet_timer()
             return
+        if self._stop_requested:
+            # Stopping: drop the batch rather than launch a worker that
+            # would write into a client shutdown is about to close.
+            return
         with self._lock:
             self._burst_mode = False
         self._submit_batch(paths)
@@ -454,59 +472,65 @@ class CodeWatcher(FileSystemEventHandler):
         return rss_mb is not None and rss_mb > WATCHER_MAX_RSS_MB
 
     def _submit_batch(self, paths: set[str]) -> None:
+        # The stop check, the running check and the thread launch all happen
+        # under `_batch_lock`, and stop() snapshots `_batch_thread` under the
+        # same lock after setting `_stop_requested` — so a batch can never
+        # launch after stop() has taken its snapshot (the old TOCTOU where
+        # `_launch_batch_thread` assigned/started outside the lock and a
+        # finishing worker's tail could spawn a new thread stop() never
+        # saw or joined).
         with self._batch_lock:
+            if self._stop_requested:
+                return
             if self._batch_running:
                 self._pending_batch |= paths
                 return
             self._batch_running = True
-        self._launch_batch_thread(paths)
+            thread = threading.Thread(target=self._run_batch, args=(paths,), daemon=True)
+            self._batch_thread = thread
+            thread.start()
 
-    def _launch_batch_thread(self, paths: set[str]) -> None:
-        def run() -> None:
-            t0 = time.monotonic()
-            with self._lock:
-                actions = {p: self._pending_actions.pop(p, "modify") for p in paths}
-            indexed_files = deleted_files = 0
-            indexed_chunks = deleted_chunks = 0
-            for p in sorted(paths):
-                try:
-                    if actions.get(p) == "delete":
-                        deleted_chunks += self._indexer.delete_file(p)
-                        deleted_files += 1
-                    else:
-                        indexed_chunks += self._indexer.index_file(p)
-                        indexed_files += 1
-                except Exception:
-                    logger.exception("watcher: batch re-index failed for %s", p)
-                # Cooperative yield between files (UPG-REST-STARVATION requirement
-                # #1's "explicit yields") — this worker already runs off the
-                # request-handling thread, but ceding the GIL between files gives
-                # request handlers a scheduling opportunity on every iteration of
-                # a large batch rather than only between embed sub-batches deep
-                # inside index_file/delete_file.
-                time.sleep(0)
-            if self._searcher_refresh:
-                self._searcher_refresh()
-            with self._batch_lock:
-                self._last_batch_duration_s = time.monotonic() - t0
-                self._batch_running = False
-                next_paths = self._pending_batch
-                self._pending_batch = set()
-            # UPG-WATCH-REVERT-CHURN diagnostics: one line per debounced churn
-            # job with its size, so a large watcher-driven reindex is visible
-            # in the log instead of a silent multi-minute gap.
-            logger.info(
-                "watcher: churn batch done — %d files ingested (%d chunks re-embedded), "
-                "%d files de-indexed (%d chunks deleted), %.1fs",
-                indexed_files, indexed_chunks, deleted_files, deleted_chunks,
-                self._last_batch_duration_s,
-            )
-            if next_paths:
-                self._maybe_run_or_defer(next_paths)
-
-        thread = threading.Thread(target=run, daemon=True)
-        self._batch_thread = thread
-        thread.start()
+    def _run_batch(self, paths: set[str]) -> None:
+        t0 = time.monotonic()
+        with self._lock:
+            actions = {p: self._pending_actions.pop(p, "modify") for p in paths}
+        indexed_files = deleted_files = 0
+        indexed_chunks = deleted_chunks = 0
+        for p in sorted(paths):
+            try:
+                if actions.get(p) == "delete":
+                    deleted_chunks += self._indexer.delete_file(p)
+                    deleted_files += 1
+                else:
+                    indexed_chunks += self._indexer.index_file(p)
+                    indexed_files += 1
+            except Exception:
+                logger.exception("watcher: batch re-index failed for %s", p)
+            # Cooperative yield between files (UPG-REST-STARVATION requirement
+            # #1's "explicit yields") — this worker already runs off the
+            # request-handling thread, but ceding the GIL between files gives
+            # request handlers a scheduling opportunity on every iteration of
+            # a large batch rather than only between embed sub-batches deep
+            # inside index_file/delete_file.
+            time.sleep(0)
+        if self._searcher_refresh:
+            self._searcher_refresh()
+        with self._batch_lock:
+            self._last_batch_duration_s = time.monotonic() - t0
+            self._batch_running = False
+            next_paths = self._pending_batch
+            self._pending_batch = set()
+        # UPG-WATCH-REVERT-CHURN diagnostics: one line per debounced churn
+        # job with its size, so a large watcher-driven reindex is visible
+        # in the log instead of a silent multi-minute gap.
+        logger.info(
+            "watcher: churn batch done — %d files ingested (%d chunks re-embedded), "
+            "%d files de-indexed (%d chunks deleted), %.1fs",
+            indexed_files, indexed_chunks, deleted_files, deleted_chunks,
+            self._last_batch_duration_s,
+        )
+        if next_paths:
+            self._maybe_run_or_defer(next_paths)
 
     def watcher_status(self) -> dict:
         """Observability fields for `status` (UPG-WATCHER-PRESSURE-GOVERNOR):
@@ -650,7 +674,15 @@ class CodeWatcher(FileSystemEventHandler):
 
     def stop(self) -> None:
         with self._lifecycle_lock:
-            self._stop_requested = True
+            # Set the flag and snapshot the batch thread under `_batch_lock`
+            # — the same lock `_submit_batch` holds across its stop check
+            # and thread launch. Once this section returns, no batch can
+            # launch (its check now sees the flag) and the snapshot is the
+            # last batch that can ever exist, so the join below cannot
+            # miss a thread spawned after the snapshot.
+            with self._batch_lock:
+                self._stop_requested = True
+                batch_thread = self._batch_thread
             self._running = False
             if self._rescan_timer is not None:
                 self._rescan_timer.cancel()
@@ -667,3 +699,23 @@ class CodeWatcher(FileSystemEventHandler):
                 # reads True→join returns immediately, so no fire is missed.
                 if self._observer.is_alive():
                     self._observer.join()
+            # Join the in-flight batch worker: it may be inside
+            # indexer.index_file/delete_file (a Chroma write under the
+            # shared write lock) right now, and callers that stop() the
+            # watcher in order to close the indexer must not see stop()
+            # return while that write is still live. Bounded: a batch
+            # stuck in embed() outliving the timeout is still drained by
+            # CodeIndexer.close()'s operation-gate/write-lock drain, which
+            # is the authoritative barrier before the client closes.
+            if (
+                batch_thread is not None
+                and batch_thread.is_alive()
+                and batch_thread is not threading.current_thread()
+            ):
+                batch_thread.join(timeout=BATCH_JOIN_TIMEOUT_S)
+                if batch_thread.is_alive():
+                    logger.warning(
+                        "watcher: batch thread did not finish within %.1fs of stop(); "
+                        "indexer close will drain its write via the shared write lock",
+                        BATCH_JOIN_TIMEOUT_S,
+                    )

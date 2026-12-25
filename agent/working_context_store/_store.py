@@ -12,10 +12,13 @@ import sqlite3
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable
 
 from agent.chroma_dispatch import timed_chroma_call
+from agent.chroma_hnsw import ensure_hnsw_single_threaded
+from agent.chroma_write_lock import ChromaWriteLock
 from agent.working_context_store._audit import audit
 from agent.working_context_store._encryption import _build_encryptor, _extract_file_paths, _NoteEncryptor
 from agent.working_context_store._events import NOTE_EVENT_ACTORS, NOTE_EVENT_KINDS, fold as _fold_note_events
@@ -1033,7 +1036,21 @@ class WorkingContextStore:
         notes_chroma_client=None,
         embed_query_fn=None,
         embed_model: str | None = None,
+        chroma_write_lock=None,
+        operation_gate=None,
     ) -> None:
+        # Serialises every Chroma write against this store. When the store
+        # shares its PersistentClient with a CodeIndexer, the caller passes
+        # the indexer's lock (attach_embedder does the same upgrade); a
+        # standalone store gets its own, so its writes are still mutually
+        # serialised even without a shared client.
+        self._chroma_write_lock = chroma_write_lock or ChromaWriteLock()
+        # Shared with CodeIndexer when the store shares its PersistentClient
+        # (attach_embedder upgrades this, like the write lock). Pure Chroma
+        # READS register here so CodeIndexer.close() drains them before
+        # closing the client; writes are already drained via the shared
+        # write lock's acquire_for_close. None for standalone stores.
+        self._operation_gate = operation_gate
         self._db_path = Path(db_dir) / "working_context.sqlite"
         self._encryptor: _NoteEncryptor | None = _build_encryptor()
         # Semantic recall: embed notes at write time, cosine search at recall time
@@ -1101,13 +1118,23 @@ class WorkingContextStore:
                 # default would make it meaningless), and chroma ids come
                 # from SQLite's GLOBAL INTEGER PRIMARY KEY AUTOINCREMENT, so
                 # ids never collide across workspaces.
-                self._notes_col = notes_chroma_client.get_or_create_collection(
-                    name="working_memory",
-                    # hnsw:num_threads=1: same single-threaded HNSW guard as
-                    # the code collections (chromadb Rust HNSW writer safety);
-                    # applies only on first creation.
-                    metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
-                )
+                with self._chroma_write_lock:
+                    self._notes_col = notes_chroma_client.get_or_create_collection(
+                        name="working_memory",
+                        # hnsw:num_threads=1: same single-threaded HNSW guard
+                        # as the code collections (chromadb Rust HNSW writer
+                        # safety); applies only on first creation — existing
+                        # collections are migrated below.
+                        metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
+                    )
+                    if not ensure_hnsw_single_threaded(
+                        self._notes_col, collection_name="working_memory"
+                    ):
+                        logger.error(
+                            "working_memory collection could not be migrated to "
+                            "hnsw:num_threads=1; note writes remain serialised by "
+                            "the shared write lock but HNSW stays multi-threaded"
+                        )
             except Exception:
                 pass  # embedding unavailable — fall back to SQL LIKE silently
         self._init_db()
@@ -1135,6 +1162,24 @@ class WorkingContextStore:
             and os.getenv("VECTR_ENCRYPT_DISABLE_NOTE_VECTORS", "") == "1"
         )
 
+    @contextmanager
+    def _chroma_operation(self):
+        """Register a pure Chroma read with the shared operation gate.
+
+        No-op when no gate is shared (standalone store). The gate is a
+        counter, not a lock: it never blocks, it only makes close() wait
+        for in-flight reads and reject new ones once closing begins.
+        """
+        gate = getattr(self, "_operation_gate", None)
+        if gate is None:
+            yield
+            return
+        gate.begin()
+        try:
+            yield
+        finally:
+            gate.end()
+
     @property
     def embedder_ready(self) -> bool:
         """True once an embedder is attached — either passed to __init__ or
@@ -1151,6 +1196,8 @@ class WorkingContextStore:
         notes_chroma_client,
         embed_query_fn=None,
         embed_model: str | None = None,
+        chroma_write_lock=None,
+        operation_gate=None,
     ) -> None:
         """Upgrade an embedder-less store (constructed with embed_fn=None) to
         semantic recall, once an embedding model becomes available
@@ -1183,14 +1230,31 @@ class WorkingContextStore:
                 return  # already attached
             if embed_fn is None or notes_chroma_client is None or self._vectors_disabled():
                 return
+            if chroma_write_lock is not None:
+                # Adopt the indexer's lock BEFORE opening the collection so
+                # every subsequent note write serialises with chunk writes
+                # on this shared PersistentClient.
+                self._chroma_write_lock = chroma_write_lock
+            if operation_gate is not None:
+                self._operation_gate = operation_gate
             try:
                 # GLOBAL collection — same invariant as the __init__ creation
                 # site above: query paths must over-fetch before filtering
                 # (working_memory_fetch_width()).
-                notes_col = notes_chroma_client.get_or_create_collection(
-                    name="working_memory",
-                    metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
-                )
+                with self._chroma_write_lock:
+                    notes_col = notes_chroma_client.get_or_create_collection(
+                        name="working_memory",
+                        metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
+                    )
+                    if not ensure_hnsw_single_threaded(
+                        notes_col, collection_name="working_memory"
+                    ):
+                        logger.error(
+                            "working_memory collection could not be migrated to "
+                            "hnsw:num_threads=1 on attach; note writes remain "
+                            "serialised by the shared write lock but HNSW stays "
+                            "multi-threaded"
+                        )
             except Exception:
                 return  # embedding still unavailable — stay on SQL LIKE fallback
             self._embed_query_fn = embed_query_fn or embed_fn
@@ -1871,8 +1935,9 @@ class WorkingContextStore:
         if self._notes_col is not None and self._embed_fn is not None:
             try:
                 vec = self._embed_fn([content])[0]
-                with timed_chroma_call("upsert"):
-                    self._notes_col.upsert(ids=[str(note_id)], embeddings=[vec])
+                with self._chroma_write_lock:
+                    with timed_chroma_call("upsert"):
+                        self._notes_col.upsert(ids=[str(note_id)], embeddings=[vec])
             except Exception:
                 pass  # embedding failure never blocks the write path
 
@@ -2812,7 +2877,7 @@ class WorkingContextStore:
         session_id: scope="session" enforcement (TRIGGER-ENGINE wave 2a) —
         see recall()'s docstring; the same post-LIMIT trade-off applies.
         """
-        with timed_chroma_call("count"):
+        with self._chroma_operation(), timed_chroma_call("count"):
             col_count = self._notes_col.count()
         if col_count == 0:
             return []
@@ -2842,7 +2907,7 @@ class WorkingContextStore:
         n_query = working_memory_fetch_width(limit, col_count, floor=kind_floor)
 
         q_vec = self._embed_query_fn([query])[0]
-        with timed_chroma_call("query"):
+        with self._chroma_operation(), timed_chroma_call("query"):
             results = self._notes_col.query(query_embeddings=[q_vec], n_results=n_query)
 
         if not results or not results["ids"] or not results["ids"][0]:
@@ -3030,7 +3095,8 @@ class WorkingContextStore:
         created before this mechanism existed)."""
         if self._notes_col is None:
             return None
-        metadata = self._notes_col.metadata or {}
+        with self._chroma_operation():
+            metadata = self._notes_col.metadata or {}
         model = metadata.get(_NOTES_EMBED_MODEL_KEY)
         return str(model) if model else None
 
@@ -3056,14 +3122,17 @@ class WorkingContextStore:
         """
         if self._notes_col is None or not self._embed_model:
             return
+        with self._chroma_operation():
+            _meta = self._notes_col.metadata or {}
         merged = {
-            k: v for k, v in (self._notes_col.metadata or {}).items()
+            k: v for k, v in _meta.items()
             if k != "hnsw:space"
         }
         merged[_NOTES_EMBED_MODEL_KEY] = self._embed_model
         try:
-            with timed_chroma_call("modify"):
-                self._notes_col.modify(metadata=merged)
+            with self._chroma_write_lock:
+                with timed_chroma_call("modify"):
+                    self._notes_col.modify(metadata=merged)
         except Exception:
             pass
 
@@ -3080,7 +3149,7 @@ class WorkingContextStore:
         stamped = self._stored_notes_embed_model()
         if stamped == self._embed_model:
             return
-        with timed_chroma_call("count"):
+        with self._chroma_operation(), timed_chroma_call("count"):
             count = self._notes_col.count()
         if count == 0:
             self._write_notes_embed_model_stamp()
@@ -3141,8 +3210,9 @@ class WorkingContextStore:
             batch_contents = contents[start:start + _NOTES_REEMBED_BATCH_SIZE]
             vectors = self._embed_fn(batch_contents)
             try:
-                with timed_chroma_call("upsert"):
-                    self._notes_col.upsert(ids=batch_ids, embeddings=vectors)
+                with self._chroma_write_lock:
+                    with timed_chroma_call("upsert"):
+                        self._notes_col.upsert(ids=batch_ids, embeddings=vectors)
             except ChromaError as exc:
                 if not _is_embedding_dimension_conflict(exc):
                     raise
@@ -3163,8 +3233,9 @@ class WorkingContextStore:
                 )
                 self._recreate_notes_collection()
                 self._notes_collection_recreated = True
-                with timed_chroma_call("upsert"):
-                    self._notes_col.upsert(ids=batch_ids, embeddings=vectors)
+                with self._chroma_write_lock:
+                    with timed_chroma_call("upsert"):
+                        self._notes_col.upsert(ids=batch_ids, embeddings=vectors)
         return len(contents)
 
     def _recreate_notes_collection(self) -> None:
@@ -3183,15 +3254,25 @@ class WorkingContextStore:
         if self._notes_chroma_client is None:
             self._notes_col = None
             return
-        try:
-            with timed_chroma_call("delete"):
-                self._notes_chroma_client.delete_collection("working_memory")
-        except Exception:
-            pass  # nothing to delete — create below
-        self._notes_col = self._notes_chroma_client.get_or_create_collection(
-            name="working_memory",
-            metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
-        )
+        # One lock span for drop+recreate: no other writer may observe (or
+        # write into) the collection between the two operations.
+        with self._chroma_write_lock:
+            try:
+                with timed_chroma_call("delete"):
+                    self._notes_chroma_client.delete_collection("working_memory")
+            except Exception:
+                pass  # nothing to delete — create below
+            self._notes_col = self._notes_chroma_client.get_or_create_collection(
+                name="working_memory",
+                metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
+            )
+            if not ensure_hnsw_single_threaded(
+                self._notes_col, collection_name="working_memory"
+            ):
+                logger.error(
+                    "recreated working_memory collection could not be migrated "
+                    "to hnsw:num_threads=1"
+                )
 
     def backfill_missing_vectors(self) -> int:
         """Embed and store a vector for every note that doesn't have one yet
@@ -3220,7 +3301,7 @@ class WorkingContextStore:
         if not rows:
             return 0
 
-        with timed_chroma_call("get"):
+        with self._chroma_operation(), timed_chroma_call("get"):
             existing_ids: set[str] = set(self._notes_col.get(include=[])["ids"])
 
         ids: list[str] = []
@@ -3244,8 +3325,9 @@ class WorkingContextStore:
             batch_ids = ids[start:start + _NOTES_REEMBED_BATCH_SIZE]
             batch_contents = contents[start:start + _NOTES_REEMBED_BATCH_SIZE]
             vectors = self._embed_fn(batch_contents)
-            with timed_chroma_call("upsert"):
-                self._notes_col.upsert(ids=batch_ids, embeddings=vectors)
+            with self._chroma_write_lock:
+                with timed_chroma_call("upsert"):
+                    self._notes_col.upsert(ids=batch_ids, embeddings=vectors)
         logger.info("vectr: backfilled %d working-memory note vector(s)", len(contents))
         return len(contents)
 
@@ -3845,8 +3927,9 @@ class WorkingContextStore:
             )
         if count > 0 and self._notes_col is not None:
             try:
-                with timed_chroma_call("delete"):
-                    self._notes_col.delete(ids=[str(note_id)])
+                with self._chroma_write_lock:
+                    with timed_chroma_call("delete"):
+                        self._notes_col.delete(ids=[str(note_id)])
             except Exception:
                 pass
         return count > 0
@@ -3966,11 +4049,12 @@ class WorkingContextStore:
             conn.execute("DELETE FROM symbol_triggers WHERE workspace = ?", (workspace,))
         if deleted > 0 and self._notes_col is not None:
             try:
-                with timed_chroma_call("get"):
-                    existing_ids = self._notes_col.get(include=[])["ids"]
-                if existing_ids:
-                    with timed_chroma_call("delete"):
-                        self._notes_col.delete(ids=existing_ids)
+                with self._chroma_write_lock:
+                    with timed_chroma_call("get"):
+                        existing_ids = self._notes_col.get(include=[])["ids"]
+                    if existing_ids:
+                        with timed_chroma_call("delete"):
+                            self._notes_col.delete(ids=existing_ids)
             except Exception:
                 pass
         audit("FORGET_ALL", workspace=workspace, deleted=deleted)
@@ -3990,11 +4074,12 @@ class WorkingContextStore:
             conn.execute("DELETE FROM symbol_triggers")
         if self._notes_col is not None:
             try:
-                with timed_chroma_call("get"):
-                    existing_ids = self._notes_col.get(include=[])["ids"]
-                if existing_ids:
-                    with timed_chroma_call("delete"):
-                        self._notes_col.delete(ids=existing_ids)
+                with self._chroma_write_lock:
+                    with timed_chroma_call("get"):
+                        existing_ids = self._notes_col.get(include=[])["ids"]
+                    if existing_ids:
+                        with timed_chroma_call("delete"):
+                            self._notes_col.delete(ids=existing_ids)
             except Exception:
                 pass
         audit("FORGET_ALL_WORKSPACES", deleted=deleted)
@@ -4713,7 +4798,7 @@ class WorkingContextStore:
         ):
             try:
                 activity_vector = self._embed_query_fn([query])[0]
-                with timed_chroma_call("get"):
+                with self._chroma_operation(), timed_chroma_call("get"):
                     fetched = self._notes_col.get(
                         ids=[str(n.note_id) for n in notes_wanting_semantic],
                         include=["embeddings"],
