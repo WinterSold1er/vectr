@@ -1103,7 +1103,10 @@ class WorkingContextStore:
                 # ids never collide across workspaces.
                 self._notes_col = notes_chroma_client.get_or_create_collection(
                     name="working_memory",
-                    metadata={"hnsw:space": "cosine"},
+                    # hnsw:num_threads=1: same single-threaded HNSW guard as
+                    # the code collections (chromadb Rust HNSW writer safety);
+                    # applies only on first creation.
+                    metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
                 )
             except Exception:
                 pass  # embedding unavailable — fall back to SQL LIKE silently
@@ -1186,7 +1189,7 @@ class WorkingContextStore:
                 # (working_memory_fetch_width()).
                 notes_col = notes_chroma_client.get_or_create_collection(
                     name="working_memory",
-                    metadata={"hnsw:space": "cosine"},
+                    metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
                 )
             except Exception:
                 return  # embedding still unavailable — stay on SQL LIKE fallback
@@ -3187,7 +3190,7 @@ class WorkingContextStore:
             pass  # nothing to delete — create below
         self._notes_col = self._notes_chroma_client.get_or_create_collection(
             name="working_memory",
-            metadata={"hnsw:space": "cosine"},
+            metadata={"hnsw:space": "cosine", "hnsw:num_threads": 1},
         )
 
     def backfill_missing_vectors(self) -> int:

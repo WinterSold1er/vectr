@@ -357,6 +357,7 @@ class TestCodeIndexer:
         first = CodeIndexer(str(tmp_path), db_path=db)
         first.index_workspace()
         assert first.total_chunks > 0
+        first.close()  # simulated restart: previous owner must release the DB lock
 
         # The "warm start": a brand-new indexer over the same persisted db,
         # before anything has been walked in this one.
@@ -393,6 +394,7 @@ class TestCodeIndexer:
         first = CodeIndexer(str(tmp_path), db_path=db)
         first.index_workspace()
         assert first.total_chunks > 0
+        first.close()  # simulated restart: previous owner must release the DB lock
 
         # The "warm start": a brand-new indexer over the same persisted db,
         # before anything has been walked in this one.
@@ -627,6 +629,7 @@ class TestCodeIndexer:
         idx1 = CodeIndexer(str(tmp_path), db_path=db)
         idx1.index_workspace()
         count_after_first = idx1.total_chunks
+        idx1.close()  # simulated restart: previous owner must release the DB lock
 
         idx2 = CodeIndexer(str(tmp_path), db_path=db)
         idx2.index_workspace()
@@ -3066,6 +3069,7 @@ class TestIndexResourceGovernor:
         indexer1 = CodeIndexer(workspace_root=str(tmp_path), db_path=db_path)
         with pytest.raises(RuntimeError, match="simulated crash"):
             indexer1.index_workspace()
+        indexer1.close()  # simulated process crash/restart: kernel drops the DB lock
 
         class _RecordingProvider:
             def __init__(self) -> None:
@@ -4551,6 +4555,7 @@ class TestEmbedModelStampRebuildTrigger:
             idx_module, "get_embed_provider", lambda _model: _Small384Provider()
         )
         from agent.indexer import CodeIndexer
+        indexer.close()  # simulated restart: previous owner must release the DB lock
         idx2 = CodeIndexer(
             workspace_root=str(tmp_path),
             embed_model="different-dimension-model",
@@ -4604,6 +4609,7 @@ class TestEmbedModelStampAutoselectIntegration:
         count_before = idx1._collection.count()
         assert count_before > 0
         assert idx1._stored_embed_model() == model_1
+        idx1.close()  # simulated restart: previous owner must release the DB lock
 
         # Run 2: a (test-only, never-shipped) evidence row now matches this
         # fingerprint's dominant language and selects a DIFFERENT model —

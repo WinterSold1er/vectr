@@ -15,6 +15,7 @@ import numpy as np
 
 from agent.chroma_dispatch import timed_chroma_call as _timed_chroma_call
 from agent.chunk_quality import build_purpose_text, is_symbol_bearing_chunk
+from agent.db_lock import DbLock
 from agent.config import DUAL_VECTOR_ENABLED as _DUAL_VECTOR_ENABLED
 from agent.config import EMBEDDING_DEFAULT_MODEL as _EMBEDDING_DEFAULT_MODEL
 from agent.config import FETCH_MISALIGN_NEAREST_MAX
@@ -164,6 +165,20 @@ class CodeIndexer:
         db_dir = Path(db_path) if db_path else _vectr_cache_root() / "db" / self._workspace_hash()
         db_dir.mkdir(parents=True, exist_ok=True)
         self._db_dir = db_dir
+        # In-process write serialisation: every Chroma write (index_workspace /
+        # index_file / delete_file and the internal upsert/delete/recreate
+        # helpers, including the deferred purpose executor) runs under this
+        # one re-entrant lock, so watcher threads, bulk indexing and purpose
+        # passes can never interleave updatePoint/persistDirty calls against
+        # the same collections. Re-entrant because the public entries nest the
+        # helpers (index_file -> _delete_chunks_for_file + _upsert_purpose_vectors,
+        # index_workspace -> _prune_orphaned_chunks -> delete_file).
+        self._write_lock = threading.RLock()
+        # Cross-process single-owner guard: acquire BEFORE opening Chroma.
+        # A second process (or indexer) on the same db_dir fails here with
+        # DbLockHeldError instead of co-writing the same PersistentClient DB.
+        # Held until close(); the kernel releases it on process exit.
+        self._db_lock = DbLock(db_dir).acquire()
 
         self._client = chromadb.PersistentClient(path=str(db_dir))
         self._create_collections()
@@ -276,10 +291,18 @@ class CodeIndexer:
         return hashlib.md5(str(self.workspace_root).encode()).hexdigest()[:12]
 
     def _create_collections(self) -> None:
+        # hnsw:num_threads=1: chromadb 1.5.9's Rust HNSW updatePoint /
+        # persistDirty is not safe under concurrent writers; single-threaded
+        # HNSW removes the intra-collection race even for the remaining
+        # readers/writers. Only applies when the collection is first
+        # created — get_or_create_collection ignores metadata for an
+        # existing collection (it keeps the stored parameters until the
+        # collection is dropped via _recreate_collections).
         self._collection = self._client.get_or_create_collection(
             name="code_chunks",
             metadata={
                 "hnsw:space": "cosine",
+                "hnsw:num_threads": 1,
                 "hnsw:construction_ef": 200,  # default 100 — denser graph, better recall
                 "hnsw:search_ef": 100,         # default 10 — wider beam search at query time
                 "hnsw:M": 32,                  # default 16 — more neighbours per node
@@ -296,6 +319,7 @@ class CodeIndexer:
             name="code_chunks_purpose",
             metadata={
                 "hnsw:space": "cosine",
+                "hnsw:num_threads": 1,
                 "hnsw:construction_ef": 200,
                 "hnsw:search_ef": 100,
                 "hnsw:M": 32,
@@ -303,6 +327,10 @@ class CodeIndexer:
         )
 
     def _recreate_collections(self) -> None:
+        with self._write_lock:
+            self._recreate_collections_impl()
+
+    def _recreate_collections_impl(self) -> None:
         """Drop and recreate both vector collections.
 
         ChromaDB pins a collection's embedding dimensionality at first insert
@@ -344,7 +372,17 @@ class CodeIndexer:
     ) -> tuple[int, int]:
         """Walk workspace, index all supported files. Returns (files_indexed, chunks_total).
 
-        Three-phase pipeline:
+        Serialised under ``self._write_lock`` (see __init__) so a bulk
+        index can never interleave Chroma writes with watcher
+        ``index_file``/``delete_file`` or a deferred purpose pass.
+        """
+        with self._write_lock:
+            return self._index_workspace_impl(gitignore_patterns, force)
+
+    def _index_workspace_impl(
+        self, gitignore_patterns: list[str] | None = None, force: bool = False,
+    ) -> tuple[int, int]:
+        """Three-phase pipeline:
           1. Parallel chunking   — ThreadPoolExecutor, tree-sitter releases GIL
           2. Global batch embed  — 256-chunk batches across all files (vs 64 per-file)
           3. Incremental skip    — files unchanged since last index are skipped via mtime cache
@@ -739,7 +777,17 @@ class CodeIndexer:
         return len(self._indexed_files), self.total_chunks
 
     def index_file(self, file_path: str) -> int:
-        """Chunk and embed a single file. Returns number of chunks indexed."""
+        """Chunk and embed a single file. Returns number of chunks indexed.
+
+        Serialised under ``self._write_lock`` — this is the entry point the
+        file watcher calls directly, so the lock is what stops it bypassing
+        the bulk-index path (``VectrService._index_lock`` only guards
+        ``service.index``/``_do_index``, never the watcher).
+        """
+        with self._write_lock:
+            return self._index_file_impl(file_path)
+
+    def _index_file_impl(self, file_path: str) -> int:
         chunks = chunk_file(file_path)
         if not chunks:
             return 0
@@ -794,13 +842,22 @@ class CodeIndexer:
 
         Returns the number of body-collection chunks removed — used by the
         watcher's batch worker for its per-batch churn diagnostic
-        (UPG-WATCH-REVERT-CHURN)."""
+        (UPG-WATCH-REVERT-CHURN). Serialised under ``self._write_lock``
+        (see ``index_file``)."""
+        with self._write_lock:
+            return self._delete_file_impl(file_path)
+
+    def _delete_file_impl(self, file_path: str) -> int:
         removed = self._delete_chunks_for_file(file_path)
         self._indexed_files.discard(file_path)
         self._refresh_chunk_count_caches()
         return removed
 
     def _delete_chunks_for_file(self, file_path: str) -> int:
+        with self._write_lock:
+            return self._delete_chunks_for_file_impl(file_path)
+
+    def _delete_chunks_for_file_impl(self, file_path: str) -> int:
         """Remove chunks for `file_path` from both collections and apply the
         incremental stats delta (UPG-REST-STARVATION). Internal: unlike
         `delete_file()`, does not touch `_indexed_files` — used by
@@ -835,6 +892,18 @@ class CodeIndexer:
     # ------------------------------------------------------------------
 
     def _upsert_purpose_vectors(
+        self,
+        chunks: list[CodeChunk],
+        governed: bool = False,
+        file_mtimes: dict[str, float] | None = None,
+    ) -> None:
+        # The deferred purpose executor calls this directly (not via
+        # index_workspace/index_file), so it must take the write lock
+        # itself; nested calls from those entries re-enter harmlessly.
+        with self._write_lock:
+            self._upsert_purpose_vectors_impl(chunks, governed, file_mtimes)
+
+    def _upsert_purpose_vectors_impl(
         self,
         chunks: list[CodeChunk],
         governed: bool = False,
@@ -1729,6 +1798,11 @@ class CodeIndexer:
         client = getattr(self, "_client", None)
         if client is not None:
             client.close()
+        # Release the cross-process DB lock last, only after Chroma is
+        # closed, so a successor process cannot open the DB mid-teardown.
+        db_lock = getattr(self, "_db_lock", None)
+        if db_lock is not None:
+            db_lock.release()
 
     def __del__(self) -> None:
         # Best-effort only — must never raise, especially during interpreter

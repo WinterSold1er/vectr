@@ -58,6 +58,7 @@ from agent.config import (
     MEMORY_WRITE_USER_QUOTE_AUTO_BIND_MAX_AGE_SECONDS,
     vectr_cache_root,
 )
+from agent.db_lock import DbLock
 from agent.eviction_advisor import EvictionAdvisor
 from agent.proxy_anchors import suggest_proxy_anchors
 from agent.trigger_engine import TriggerFireLedger, TurnInjectionLedger, token_estimate
@@ -308,6 +309,21 @@ class VectrService:
         from agent.fs_permissions import secure_dir
         secure_dir(db_dir)
         self._db_dir = db_dir
+        # Cross-process single-owner guard, taken BEFORE any store in this
+        # DB dir is opened (WorkingContextStore/EpisodeStore here, Chroma
+        # via CodeIndexer in phase 2). Two daemons for the same DB used to
+        # co-write one Chroma PersistentClient and corrupt its HNSW index;
+        # the second construction now fails fast with DbLockHeldError
+        # (daemon startup aborts) instead of silently co-writing. Held for
+        # the service's lifetime and released in shutdown(); a dead
+        # process's lock is dropped by the kernel, so a leftover lock file
+        # alone never blocks a restart. CodeIndexer takes its own lock on
+        # the chroma subdir for direct (non-service) constructions.
+        self._db_lock = DbLock(db_dir).acquire()
+        # Safety net for a service dropped without shutdown(): release the
+        # lock at GC (finalize callback references only the lock object,
+        # never the service). shutdown()'s explicit release is idempotent.
+        weakref.finalize(self, self._db_lock.release)
 
         logger.info("Initialising Vectr for workspace: %s (db: %s)", self._workspace_root, db_dir)
 
@@ -925,8 +941,16 @@ class VectrService:
         # shares the same underlying client — see attach_embedder above).
         # Without this, every VectrService that ever reaches phase 2 leaks a
         # native worker-thread pool for the rest of the process's life.
-        if self._indexer is not None:
-            self._indexer.close()
+        try:
+            if self._indexer is not None:
+                self._indexer.close()
+        finally:
+            # Always release the DB single-owner lock even if indexer.close()
+            # raises — a leaked flock would block every restart until the
+            # process exits. Release is idempotent (shutdown may run twice).
+            db_lock = getattr(self, "_db_lock", None)
+            if db_lock is not None:
+                db_lock.release()
         # Release the dedicated search/fetch vector-store-dispatch executor
         # — created unconditionally in phase 1, so always present regardless
         # of how far phase 2 got. Invoked through its finalizer (see

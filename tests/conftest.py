@@ -37,6 +37,30 @@ from fastapi.testclient import TestClient
 from app.service import VectrService as _RealVectrService
 
 
+def wait_for_deferred_purpose_pass(idx, timeout: float = 30.0) -> None:
+    """FIFO drain barrier for ``CodeIndexer``'s deferred purpose-vector pass.
+
+    ``index_workspace()`` submits at most one purpose pass to a single-worker
+    ``ThreadPoolExecutor`` (``idx._purpose_executor``) and returns before it
+    lands. Submitting a no-op barrier future to that same FIFO executor and
+    waiting for it guarantees every pass queued *before* this call has run to
+    completion — unlike a ``purpose_vectors_pending`` poll, which can expire
+    silently under load and let assertions read a half-updated collection.
+    Raises ``TimeoutError`` (loudly, naming the mechanism) if the barrier
+    does not complete within ``timeout`` seconds.
+    """
+    executor = getattr(idx, "_purpose_executor", None)
+    if executor is None:
+        return
+    try:
+        executor.submit(lambda: None).result(timeout=timeout)
+    except TimeoutError:
+        raise TimeoutError(
+            f"deferred purpose pass did not drain within {timeout}s "
+            f"(single-worker _purpose_executor still busy)"
+        ) from None
+
+
 # ---------------------------------------------------------------------------
 # UPG-TEST-CACHE-ISOLATION: redirect the whole session off the real user
 # cache (~/.cache/vectr).
